@@ -72,6 +72,7 @@ export const CONTENT_TYPES = exhaustiveTuple<ContentType>()(
   "fc2",
   "amateur",
   "hentai",
+  "doujin",
 );
 
 export const MOSAICS = exhaustiveTuple<Mosaic>()("uncensored", "cracked", "leaked");
