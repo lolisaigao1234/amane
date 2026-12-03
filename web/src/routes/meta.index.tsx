@@ -13,6 +13,7 @@ import {
   IconArrowLeft,
   IconArrowRight,
   IconFilter,
+  IconRefresh,
   IconSearch,
   IconSparkles,
   IconTable,
@@ -24,6 +25,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   getFacetOptions,
+  listLibrariesOptions,
   listMetadataInfiniteOptions,
   listMetadataOptions,
   semanticStatusOptions,
@@ -52,8 +54,13 @@ import { PosterGrid } from "@/components/media/poster-grid";
 import { activeFacetFilters, addFacetId, type FacetFilters, removeFacetId } from "@/lib/facets";
 import { useNarrowViewport } from "@/hooks/use-narrow-viewport";
 import { EMBEDDING_KINDS } from "@/lib/exhaustive-maps";
-import { nextOffsetPageParam } from "@/lib/infinite-list";
-import { metaSearchSchema, METADATA_SORT_OPTIONS } from "@/lib/media/browse";
+import { BROWSE_GC_TIME, GRID_PREFETCH_MARGIN, nextOffsetPageParam } from "@/lib/infinite-list";
+import {
+  metaSearchSchema,
+  METADATA_SORT_OPTIONS,
+  newRandomSeed,
+  UNORDERED_SORT_FIELDS,
+} from "@/lib/media/browse";
 import { metaListDefaults } from "@/lib/nav-defaults";
 import { useUIStore } from "@/stores/ui";
 import classes from "./meta.module.css";
@@ -121,6 +128,20 @@ function ActiveHasFilesChip({ hasFiles, onClear }: { hasFiles: boolean; onClear:
   );
 }
 
+function ActiveLibrariesChip({
+  ids,
+  nameById,
+  onClear,
+}: {
+  ids: number[];
+  nameById: Map<number, string>;
+  onClear: () => void;
+}) {
+  const { t } = useTranslation("metadata");
+  const names = ids.map((id) => nameById.get(id) ?? `#${id}`).join(", ");
+  return <ActiveTriChip label={`${t("search.library")}: ${names}`} onClear={onClear} />;
+}
+
 function ActiveVrChip({ vr, onClear }: { vr: boolean; onClear: () => void }) {
   const { t } = useTranslation("metadata");
   return (
@@ -154,6 +175,10 @@ function MetaIndexPage() {
 
   const hasFiles = parseHasFiles(search.has_files);
   const vr = parseHasFiles(search.vr);
+  const libraryIds = search.library_id ?? [];
+  const { data: librariesData } = useQuery(listLibrariesOptions());
+  const libraries = librariesData?.items ?? [];
+  const libraryNameById = new Map(libraries.map((library) => [library.id, library.name]));
   const filePhase: FilePhaseFilters = {
     has_subtitle: parseHasFiles(search.has_subtitle),
     uncensored: parseHasFiles(search.uncensored),
@@ -167,8 +192,16 @@ function MetaIndexPage() {
     filePhase.mosaic != null ||
     filePhase.definition != null ||
     filePhase.content_type != null;
+  // 选中随机而地址上没有种子时补一个: 只替换地址, 不产生历史记录, 后退不会卡在两次补种之间.
+  useEffect(() => {
+    if (search.sort_by !== "random" || search.seed != null) return;
+    void navigate({ search: (prev) => ({ ...prev, seed: newRandomSeed() }), replace: true });
+  }, [search.sort_by, search.seed, navigate]);
+
   const [searchInput, setSearchInput] = useState(search.q ?? "");
-  const [advancedOpen, setAdvancedOpen] = useState(hasFiles !== null || vr !== null || phaseActive);
+  const [advancedOpen, setAdvancedOpen] = useState(
+    hasFiles !== null || vr !== null || phaseActive || libraryIds.length > 0,
+  );
   const debounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const filters: FacetFilters = {
@@ -182,6 +215,7 @@ function MetaIndexPage() {
   };
 
   const filterParams = {
+    library_id: libraryIds.length > 0 ? libraryIds : undefined,
     has_files: hasFiles === null ? undefined : hasFiles,
     vr: vr === null ? undefined : vr,
     has_subtitle: filePhase.has_subtitle === null ? undefined : filePhase.has_subtitle,
@@ -198,13 +232,19 @@ function MetaIndexPage() {
       ? { semantic_query: semanticQuery, semantic_kind: search.kind ?? "all" }
       : {};
 
+  // 随机排序必须有种子: 缺省时现场抽一个并写回地址, 否则翻页会换顺序.
+  const randomSeed = search.sort_by === "random" ? (search.seed ?? null) : null;
   const listQueryParams = {
     search: semanticActive ? undefined : search.q || undefined,
     sort_by: semanticActive ? undefined : search.sort_by,
     order: semanticActive ? undefined : search.order,
+    ...(randomSeed != null ? { seed: randomSeed } : {}),
     ...semanticParams,
     ...filterParams,
   };
+
+  // 可见集合的标识: 由列表请求本身派生, 新增筛选项时不必记得同步这里.
+  const selectionScope = JSON.stringify(listQueryParams);
 
   const isList = search.view === "list";
   const { data: semanticStatus, refetch: refetchSemanticStatus } =
@@ -229,7 +269,10 @@ function MetaIndexPage() {
             ? t("semantic.noEmbeddings")
             : null;
   // 语义状态未返回或不可检索时不发送列表请求, 避免先按普通排序渲染一屏.
-  const listEnabled = !semanticActive || (semanticStatus != null && semanticNotice == null);
+  // 随机排序尚无种子时先不发请求: 否则首次进入与切换排序会各发一次注定 422 的请求.
+  const seedReady = search.sort_by !== "random" || search.seed != null;
+  const listEnabled =
+    seedReady && (!semanticActive || (semanticStatus != null && semanticNotice == null));
 
   const gridQuery = useInfiniteQuery({
     ...listMetadataInfiniteOptions({
@@ -240,6 +283,7 @@ function MetaIndexPage() {
     }),
     initialPageParam: 0,
     getNextPageParam: nextOffsetPageParam,
+    gcTime: BROWSE_GC_TIME,
     enabled: !isList && listEnabled,
   });
 
@@ -353,6 +397,16 @@ function MetaIndexPage() {
     });
   }
 
+  function setLibraryFilter(ids: number[]) {
+    void navigate({
+      search: (prev) => ({
+        ...prev,
+        library_id: ids.length > 0 ? ids : undefined,
+        page: 1,
+      }),
+    });
+  }
+
   function setVrFilter(value: HasFilesFilter) {
     void navigate({
       search: (prev) => ({
@@ -395,6 +449,7 @@ function MetaIndexPage() {
     hasFiles !== null ||
     vr !== null ||
     phaseActive ||
+    libraryIds.length > 0 ||
     search.saved_query_id != null;
 
   return (
@@ -505,6 +560,20 @@ function MetaIndexPage() {
               <IconFilter size={16} />
             </HintedActionIcon>
           )}
+          {search.sort_by === "random" && !semanticMode && (
+            <HintedActionIcon
+              variant="default"
+              size={36}
+              onClick={() =>
+                void navigate({
+                  search: (prev) => ({ ...prev, seed: newRandomSeed(), page: 1 }),
+                })
+              }
+              label={t("view.reshuffle")}
+            >
+              <IconRefresh size={16} />
+            </HintedActionIcon>
+          )}
           {semanticMode && (
             <SegmentedControl
               value={search.kind ?? "all"}
@@ -529,8 +598,18 @@ function MetaIndexPage() {
               order={search.order}
               defaultSortBy="updated_at"
               defaultOrder="desc"
+              unorderedValues={UNORDERED_SORT_FIELDS}
               onChange={(sort_by, order) =>
-                void navigate({ search: (prev) => ({ ...prev, sort_by, order, page: 1 }) })
+                void navigate({
+                  search: (prev) => ({
+                    ...prev,
+                    sort_by,
+                    order,
+                    // 换到随机时立即给种子, 免得地址先到服务端再被补种改写.
+                    seed: sort_by === "random" ? newRandomSeed() : undefined,
+                    page: 1,
+                  }),
+                })
               }
             />
           )}
@@ -548,6 +627,9 @@ function MetaIndexPage() {
         <FacetFilterControls
           opened={narrowViewport || advancedOpen}
           filters={filters}
+          libraryIds={libraryIds}
+          libraries={libraries}
+          onLibrariesChange={setLibraryFilter}
           onSelect={appendFacet}
           hasFiles={hasFiles}
           onHasFilesChange={setHasFilesFilter}
@@ -590,6 +672,13 @@ function MetaIndexPage() {
                 <IconX size={14} />
               </ActionIcon>
             </Group>
+          )}
+          {libraryIds.length > 0 && (
+            <ActiveLibrariesChip
+              ids={libraryIds}
+              nameById={libraryNameById}
+              onClear={() => setLibraryFilter([])}
+            />
           )}
           {hasFiles !== null && (
             <ActiveHasFilesChip hasFiles={hasFiles} onClear={() => setHasFilesFilter(null)} />
@@ -642,9 +731,9 @@ function MetaIndexPage() {
         </Alert>
       ) : isList ? (
         <MetaTable
-          key={listLimit}
+          selectionScope={selectionScope}
           items={listQuery.data?.items ?? []}
-          isLoading={listQuery.isLoading}
+          isLoading={!seedReady || listQuery.isLoading}
           total={total}
           page={search.page}
           sortBy={search.sort_by}
@@ -655,8 +744,9 @@ function MetaIndexPage() {
       ) : (
         <>
           <PosterGrid
+            layout="adaptive"
             items={gridItems}
-            loading={gridQuery.isLoading && gridItems.length === 0}
+            loading={!seedReady || (gridQuery.isLoading && gridItems.length === 0)}
             emptyMessage={t("empty")}
             imageUrlOf={(item) => {
               const hit = semanticHits.get(item.id);
@@ -671,6 +761,8 @@ function MetaIndexPage() {
               hasNextPage={Boolean(gridQuery.hasNextPage)}
               isFetchingNextPage={gridQuery.isFetchingNextPage}
               fetchNextPage={() => void gridQuery.fetchNextPage()}
+              prefetchMargin={GRID_PREFETCH_MARGIN}
+              loadedCount={gridItems.length}
               loadedLabel={t("common:pagination.loadedOfTotal", {
                 loaded: gridItems.length,
                 total,

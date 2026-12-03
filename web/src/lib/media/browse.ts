@@ -14,6 +14,7 @@ import {
   CONTENT_TYPES,
   EMBEDDING_KINDS,
   FILE_DEFINITIONS,
+  LEGACY_FILE_DEFINITIONS,
   METADATA_SORT_FIELDS,
   MOSAICS,
   SORT_ORDERS,
@@ -32,10 +33,30 @@ export const METADATA_SORT_OPTIONS = [
   { value: "release", labelKey: "columns.release" },
   { value: "score", labelKey: "columns.score" },
   { value: "file_count", labelKey: "columns.fileCount" },
+  { value: "random", labelKey: "columns.random" },
 ] as const satisfies readonly {
   value: MetadataSortField;
   labelKey: ParseKeys<"metadata">;
 }[];
+
+/**
+ * 与升降序无关的排序项: 选中后界面不显示也不翻转方向.
+ *
+ * 当前取值与下面的 `SEEDED_SORT_FIELDS` 重合, 但语义不同: 这里说的是方向无意义,
+ * 那里说的是需要调用方额外提供参数. 任一方增项时只改对应的那一处.
+ */
+export const UNORDERED_SORT_FIELDS: readonly MetadataSortField[] = ["random"];
+
+/**
+ * 需要种子的排序项. 只有片库会生成并携带种子, 其它复用同一份排序菜单的页面必须过滤掉,
+ * 否则选中后请求缺参数、服务端返回 422, 页面表现为空列表.
+ */
+export const SEEDED_SORT_FIELDS: readonly MetadataSortField[] = ["random"];
+
+/** 去掉需要种子的排序项; 供不支持随机排序的页面构造自己的菜单. */
+export function sortOptionsWithoutSeeded(): (typeof METADATA_SORT_OPTIONS)[number][] {
+  return METADATA_SORT_OPTIONS.filter((option) => !SEEDED_SORT_FIELDS.includes(option.value));
+}
 
 /** 排序记忆值: 演员详情页的作品排序存于 ui store, 读取时经此校验, 非法整值丢弃. */
 export const metadataSortPreferenceSchema = z.object({
@@ -51,6 +72,21 @@ export const DEFAULT_METADATA_SORT_PREFERENCE: MetadataSortPreference = {
   order: "desc",
 };
 
+/**
+ * 新的随机种子.
+ *
+ * 只用于「换一批」与首次进入随机排序; 种子写进地址而不是留在组件内, 保证翻页与刷新拿到同一批顺序.
+ */
+export function newRandomSeed(): number {
+  return Math.floor(Math.random() * 0x7fffffff);
+}
+
+/** 深链或侧栏默认里可能还留着旧档位名; 未知值交给枚举校验, 再由 catch 降级. */
+function normalizeDefinition(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  return LEGACY_FILE_DEFINITIONS[value.toLowerCase()] ?? value;
+}
+
 export const metaSearchSchema = z.object({
   q: z.string().optional(),
   semantic: z.literal(1).optional(),
@@ -59,6 +95,8 @@ export const metaSearchSchema = z.object({
   view: z.enum(["grid", "list"]).catch("grid").default("grid"),
   sort_by: z.enum(METADATA_SORT_FIELDS).optional(),
   order: z.enum(SORT_ORDERS).optional(),
+  /** 随机排序的种子; 与 sort_by=random 一起出现, 决定这一批的顺序. */
+  seed: z.coerce.number().int().min(0).max(0xffffffff).optional(),
   page: z.coerce.number().int().min(1).catch(1).default(1),
   actor_id: idListSchema,
   director_id: idListSchema,
@@ -67,12 +105,16 @@ export const metaSearchSchema = z.object({
   publisher_id: idListSchema,
   series_id: idListSchema,
   user_tag_id: idListSchema,
+  library_id: idListSchema,
   has_files: z.enum(["true", "false"]).optional(),
   has_subtitle: z.enum(["true", "false"]).optional(),
   vr: z.enum(["true", "false"]).optional(),
   uncensored: z.enum(["true", "false"]).optional(),
   mosaic: z.enum(MOSAICS).optional(),
-  definition: z.enum(FILE_DEFINITIONS).optional(),
+  definition: z
+    .preprocess(normalizeDefinition, z.enum(FILE_DEFINITIONS))
+    .optional()
+    .catch(undefined),
   content_type: z.enum(CONTENT_TYPES).optional(),
   saved_query_id: z.coerce.number().int().positive().optional(),
 });

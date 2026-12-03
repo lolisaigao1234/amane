@@ -7,7 +7,7 @@
 
 import asyncio
 import hashlib
-import mimetypes
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -21,21 +21,47 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from ..db.models import Resource
+from .file_type import detect_media_type, is_image_mime
+from .images import probe_size
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from sqlalchemy.ext.asyncio import AsyncEngine
 
+    from ..net.egress import EgressPolicy
     from ..net.http import WebClient
 
 logger = structlog.get_logger()
 
 RESOURCE_URL_PREFIX = "/api/resources"
 
-# 上游把已下架资源重定向到 200 的占位图 (DMM 的 now_printing) 时不能算获取成功:
+# 剧照按站点整批下载, 每张写回记录都要借一条连接. 不设上限时一个几十张的站点会占满连接池
+# (默认 5 + 10), 同进程的整理 / 刮削随后在取连接这一步排队超时. 见 docs/dev/database.md.
+EXTRAFANART_CONCURRENCY = 4
+
+# 上游把已下架资源重定向到 200 的占位图 (DMM 的 now_printing, up-timely 的 noimage) 时不能算获取成功:
 # 否则该 URL 会被判为可用并前置, 前端最终显示占位图本身.
-_PLACEHOLDER_PATH_MARKERS: tuple[str, ...] = ("/now_printing/",)
+_PLACEHOLDER_PATH_MARKERS: tuple[str, ...] = ("/now_printing/", "/noimage.")
+
+
+def unscaled_size(record: Resource, path: Path) -> tuple[int, int] | None:
+    """判裁切用的尺寸: 超分就地放大盘上字节, 按记录的倍率除回超分前的尺寸.
+
+    只量盘上那份会让超分过的图在下次物化时按放大后的高度比较, 有缓存时阈值失效. 超分输出是
+    精确整数倍, 除回与当初记下等价, 且对升级前就已超分的行同样成立.
+
+    倍率缺失或非正、盘上读不出尺寸、除回得 0, 一律退回量盘上那份.
+    """
+    size = probe_size(path)
+    if size is None:
+        return None
+    sr = (record.meta or {}).get("sr")
+    scale = sr.get("scale") if isinstance(sr, dict) else None
+    if not isinstance(scale, int) or scale <= 0:
+        return size
+    reduced = (size[0] // scale, size[1] // scale)
+    return reduced if reduced[0] > 0 and reduced[1] > 0 else size
 
 
 def _is_placeholder_url(url: str) -> bool:
@@ -54,6 +80,12 @@ def internal_url_hash(url: str) -> str | None:
 
 def _url_hash(url: str) -> str:
     return hashlib.sha256(url.encode()).hexdigest()[:16]
+
+
+URL_HASH_PATTERN = r"^[0-9a-f]{16}$"
+"""资源 hash 的形状, 与 ``_url_hash`` 一致; 路由按它约束路径参数, 查询按它拒绝越出分片的输入."""
+
+_URL_HASH_RE = re.compile(URL_HASH_PATTERN)
 
 
 def derived_locator(src_url: str, op: str, args: str) -> str:
@@ -137,7 +169,7 @@ class ResourceStore:
         return self._base_dir / h[:2] / f"{h}{suffix}"
 
     def _relative_path(self, full_path: Path) -> str:
-        # 必须用 POSIX 分隔符; 否则 Windows 反斜杠路径与 LIKE '{h[:2]}/{h}.%' 匹配不到.
+        # 必须用 POSIX 分隔符; 否则 Windows 反斜杠路径与 GLOB '{h[:2]}/{h}.*' 匹配不到.
         return full_path.relative_to(self._base_dir).as_posix()
 
     def full_path(self, resource: Resource) -> Path:
@@ -165,7 +197,17 @@ class ResourceStore:
 
             return full_path
 
-    async def acquire(self, url: str, client: WebClient) -> Path | None:
+    async def acquire(
+        self,
+        url: str,
+        client: WebClient,
+        *,
+        egress: EgressPolicy | None = None,
+        max_bytes: int | None = None,
+        image_only: bool = False,
+    ) -> Path | None:
+        """``egress`` / ``max_bytes`` 原样交给下载通道: URL 来自第三方数据时由调用方给出策略.
+        ``image_only`` 只约束本次下载: 内容不是图片时丢弃下载结果, 不写入记录; 缓存命中照常返回."""
         # 内部 URL 是对既有 Resource 的引用: 直接解析本地文件, 不下载也不写记录.
         internal = internal_url_hash(url)
         if internal is not None:
@@ -175,16 +217,24 @@ class ResourceStore:
         # 同一 URL 的内容写入串行: 一起到达的调用都判缓存未命中, 若各自下载并改名到同一路径,
         # 后写会覆盖先写 (含先写方刚做完的就地超分), 而先写方的记录仍然作数.
         async with self._serialized(url):
-            return await self._acquire_locked(url, client)
+            return await self._acquire_locked(url, client, egress=egress, max_bytes=max_bytes, image_only=image_only)
 
-    async def _acquire_locked(self, url: str, client: WebClient) -> Path | None:
+    async def _acquire_locked(
+        self,
+        url: str,
+        client: WebClient,
+        *,
+        egress: EgressPolicy | None,
+        max_bytes: int | None,
+        image_only: bool,
+    ) -> Path | None:
         # 缓存命中且文件存在则直出. 判据是记录 + 文件存在, 不看哈希: 超分是就地覆盖, 哈希每次都会变.
         cached = await self.resolve(url)
         if cached:
             return cached
 
         # 上游改派占位图时跳过, 不占用 dest 也不写记录.
-        final_url = await client.resolve_final_url(url)
+        final_url = await client.resolve_final_url(url, egress=egress)
         if _is_placeholder_url(final_url):
             logger.warning("resource is upstream placeholder", url=url, final_url=final_url)
             return None
@@ -200,15 +250,18 @@ class ResourceStore:
         # 临时文件保留原扩展名: download 的实现可能按扩展名决定写出的格式.
         tmp = dest.with_name(f"{dest.stem}.{uuid4().hex}.part{dest.suffix}")
         try:
-            if not await client.download(url, tmp):
+            if not await client.download(url, tmp, egress=egress, max_bytes=max_bytes):
                 logger.warning("resource download failed", url=url, host=urlsplit(url).hostname)
+                return None
+            mime = detect_media_type(tmp)
+            if image_only and not is_image_mime(mime):
+                logger.warning("resource is not an image", url=url, mime=mime)
                 return None
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
 
         size = dest.stat().st_size
-        mime = mimetypes.guess_type(str(dest))[0]
         content_hash = self._hash_file(dest)
 
         # 写入记录.
@@ -252,10 +305,18 @@ class ResourceStore:
             return list(result.all())
 
     async def get_by_url_hash(self, url_hash: str) -> tuple[Resource, Path] | None:
-        # 文件名即 _url_hash(url); 按前缀匹配定位, 无需在 DB 存 hash 列.
+        """按 hash 定位资源; 文件名即 ``_url_hash(url)``, 无需在 DB 存 hash 列.
+
+        形状不符的输入直接当作不存在: GLOB 的 ``*`` / ``?`` / ``[`` 与大小写都会让匹配越出该 hash 的
+        分片, 命中别的资源的文件.
+        """
+        if _URL_HASH_RE.fullmatch(url_hash) is None:
+            return None
         async with self._session() as session:
-            pattern = f"{url_hash[:2]}/{url_hash}.%"
-            result = await session.exec(select(Resource).where(col(Resource.file_path).like(pattern)))
+            # GLOB 区分大小写且前缀是字面量, 命中 ix_resources_file_path 的范围查找; LIKE 不区分大小写,
+            # 普通 B-tree 索引用不上.
+            pattern = f"{url_hash[:2]}/{url_hash}.*"
+            result = await session.exec(select(Resource).where(col(Resource.file_path).op("GLOB")(pattern)))
             record = result.first()
             if record is None:
                 return None
@@ -292,7 +353,7 @@ class ResourceStore:
                 return None
 
             size = dest.stat().st_size
-            mime = mimetypes.guess_type(str(dest))[0]
+            mime = detect_media_type(dest)
             content_hash = self._hash_file(dest)
             meta = {"op": op, "src": src_url, "args": args}
 
@@ -355,9 +416,10 @@ class ResourceStore:
             finally:
                 tmp.unlink(missing_ok=True)
 
-            # 原地替换后重新量取, 记入的就是盘上那份.
+            # 原地替换后重新量取, 记入的就是盘上那份. 输出格式由超分配置决定, 媒体类型须一并重算.
             size = src.stat().st_size
             content_hash = self._hash_file(src)
+            mime = detect_media_type(src)
             new_meta = dict(record.meta) if record.meta else {}
             new_meta["sr"] = sr_args
 
@@ -368,6 +430,7 @@ class ResourceStore:
                     return UpscaleOutcome.SKIPPED
                 row.size = size
                 row.content_hash = content_hash
+                row.mime_type = mime
                 row.meta = new_meta
                 session.add(row)
                 await session.commit()
@@ -398,11 +461,16 @@ class ResourceStore:
         for site in priority:
             if site not in urls_by_site:
                 continue
-            results = await asyncio.gather(*[self.acquire(u, client) for u in urls_by_site[site]])
+            gate = asyncio.Semaphore(EXTRAFANART_CONCURRENCY)
+            results = await asyncio.gather(*[self._gated_acquire(gate, u, client) for u in urls_by_site[site]])
             paths = [p for p in results if p is not None]
             if paths:
                 return paths
         return []
+
+    async def _gated_acquire(self, gate: asyncio.Semaphore, url: str, client: WebClient) -> Path | None:
+        async with gate:
+            return await self.acquire(url, client)
 
     async def invalidate(self, url: str) -> None:
         async with self._session() as session:

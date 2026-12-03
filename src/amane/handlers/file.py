@@ -12,12 +12,13 @@ from ..db.repo_types import MediaFileUpdates
 from ..enums import ActorGender, DownloadableResource, LinkMode
 from ..library import MEDIA_EXTENSIONS, LibraryFileKind, LibraryScan, ancestor_dirs, prune_empty_dirs
 from ..library.rules import is_in_trash
-from ..media import ResourceStore, apply_cover_watermarks_from_info, crop_poster
+from ..media import ResourceStore, allows_poster_crop, apply_cover_watermarks_from_info, crop_poster
 from ..media import write_nfo as write_nfo_file
 from ..media.resource_store import internal_url_hash
 from ..net.http import WebClient
 from ..observability.models import OrganizeConflict, OrganizeConflictReason
 from ..organize import (
+    EXTRAFANART_NAME_TEMPLATE_DEFAULT,
     MoveMode,
     PlaceOutcome,
     ResolvedPaths,
@@ -25,7 +26,9 @@ from ..organize import (
     TargetState,
     discover_subtitles,
     execute_organize,
+    is_rebuildable_pointer,
     place_subtitles,
+    render_extrafanart_names,
     render_strm_content,
     resolve_paths,
     target_state,
@@ -94,11 +97,12 @@ async def execute_file_operations(
         return FileOperationsResult(outcome=PlaceOutcome.FAILED, error=f"源文件不存在: {media_file.path}")
 
     # 目标被别的文件占用时立即返回: 不下载图片, 不写附属文件, 不改库内任何路径.
+    # 目标是可重建的 .strm 指针时继续, 由 execute_organize 换掉旧内容.
     # 读不出目标状态时同样立即返回, 但记为失败而不是冲突.
     # 目标路径必须与 execute_organize 同一算法: 模板写死扩展名时, 模板渲染结果与真实目标不同.
     dest = video_dest(paths.video.parent, paths.video.stem, source_path)
     check = await target_state(source_path, dest)
-    if check.state is TargetState.OCCUPIED:
+    if check.state is TargetState.OCCUPIED and not await is_rebuildable_pointer(source_path, dest):
         logger.warning("organize target occupied", source=str(source_path), dest=str(dest))
         return FileOperationsResult(outcome=PlaceOutcome.CONFLICT, conflict_target=dest)
     if check.state is TargetState.UNKNOWN:
@@ -119,12 +123,13 @@ async def execute_file_operations(
             file_info=file_info,
             content_type=metadata.content_type,
             watermark_dir=watermark_dir,
+            library=library,
         )
 
     # 发现字幕: 必须在视频移动前检查同目录.
     subtitles: list[Path] = []
     if library is not None:
-        subtitles = await discover_subtitles(source_path, library.subtitle_extensions, file_info)
+        subtitles = await discover_subtitles(source_path, library.subtitle_extensions)
 
     org_result = await execute_organize(
         source=source_path,
@@ -253,7 +258,9 @@ async def commit_organized_media_file(
 ) -> None:
     """整理后的路径仍在本库内才改 path; 已离开本库且源路径不在磁盘上则删行.
 
-    目标路径已被另一行占用时删本行; 占用行缺少刮削字段则从本行补上.
+    目标路径已被另一行占用时删本行, 占用行缺少刮削字段则从本行补上. 占用判定经
+    ``update_media_file_path`` 与写入同处一个事务: 同一批里的两行落到同一目标时, 后一行
+    拿到占用行而不是 UNIQUE 失败, 整理不会整体中断.
     """
     if media.id is None:
         return
@@ -263,13 +270,13 @@ async def commit_organized_media_file(
             await repo.delete_media_file(media.id)
         return
 
-    occupant = await repo.get_media_file_by_path(str(placed))
-    if occupant is None or occupant.id == media.id:
-        updated = await repo.update_media_file(media.id, path=str(placed))
-        if updated is not None and library is not None:
-            await refresh_external_subtitle(repo, updated, library)
+    write = await repo.update_media_file_path(media.id, str(placed))
+    if write.updated is not None:
+        if library is not None:
+            await refresh_external_subtitle(repo, write.updated, library)
         return
-    if occupant.id is None:
+    occupant = write.occupant
+    if occupant is None or occupant.id is None:
         return
     occupant_updates: MediaFileUpdates = {}
     if occupant.metadata_id is None and media.metadata_id is not None:
@@ -299,22 +306,23 @@ async def _acquire_first_local(urls: list[str], store: ResourceStore, client: We
     return None
 
 
-def _copy_into_library(src: Path, dst: Path) -> None:
-    """复制到媒体库, 元数据复制失败不算失败.
+def _write_into_library(source: Path, target: Path) -> None:
+    """按新文件落盘库内产物: 模式位与 ACL 由目标目录决定, 不继承源文件.
 
-    成功路径保持 copy2 的全部行为 (Windows 的 CopyFile2 与其余平台的 copyfile + copystat).
-    网盘 / FUSE 挂载 (CloudDrive2 等) 常对 utime、chmod 返回 EPERM: copy2 在内容写入之后
-    抛错, 而元数据缺失不影响产物可用, 不应让整个整理任务失败.
+    源在 data 目录, 那里通常只授予容器用户访问; 带上源的元数据会把这张 ACL 搬进媒体库,
+    媒体服务器因此读不到产物. 先删掉旧产物再新建, 目标已存在时同样按新文件重写, 重跑整理
+    即可修好旧产物.
+
+    不写临时文件再改名: 网盘挂载 (rclone 等) 对刚写入、尚未提交的对象不支持改名, 而写入
+    本身成功, 改名返回 EIO 会让整个整理任务中断. 目录不可写时删除与写入先后失败, 按失败
+    上报.
     """
     try:
-        shutil.copy2(src, dst)
-    except OSError:
-        # 内容可能已经写好, 重拷一次以区分内容失败与元数据失败: 内容失败会在此再次抛出.
-        shutil.copyfile(src, dst)
-        try:
-            shutil.copystat(src, dst)
-        except OSError as exc:
-            logger.debug("copy metadata skipped", src=str(src), dst=str(dst), error=str(exc))
+        target.unlink(missing_ok=True)
+        shutil.copyfile(source, target)
+    except OSError as exc:
+        logger.error("library write failed", source=str(source), target=str(target), error=str(exc))
+        raise
 
 
 @in_thread
@@ -324,7 +332,7 @@ def _place_library_images(
     thumb_local: Path | None,
     poster_local: Path | None,
     trailer_local: Path | None,
-    extrafanart: Sequence[Path],
+    extrafanart_targets: Sequence[tuple[str, Path]],
     kinds: set[DownloadableResource],
     config: HotSettings | None,
     file_info: FileInfo | None,
@@ -335,15 +343,20 @@ def _place_library_images(
     # fanart 没有刮削来源, 内容取 thumb, 随 thumb 一同重写.
     if thumb_local is not None and DownloadableResource.thumb in kinds:
         paths.thumb.parent.mkdir(parents=True, exist_ok=True)
-        _copy_into_library(thumb_local, paths.thumb)
+        _write_into_library(thumb_local, paths.thumb)
         paths.fanart.parent.mkdir(parents=True, exist_ok=True)
-        _copy_into_library(thumb_local, paths.fanart)
+        _write_into_library(thumb_local, paths.fanart)
 
     if DownloadableResource.poster in kinds:
         if poster_local is not None:
             paths.poster.parent.mkdir(parents=True, exist_ok=True)
-            _copy_into_library(poster_local, paths.poster)
-        elif thumb_local is not None and config is not None and config.scraping.crop_poster:
+            _write_into_library(poster_local, paths.poster)
+        elif (
+            thumb_local is not None
+            and config is not None
+            and config.scraping.crop_poster
+            and allows_poster_crop(content_type)
+        ):
             paths.poster.parent.mkdir(parents=True, exist_ok=True)
             crop_poster(
                 paths.thumb,
@@ -354,17 +367,17 @@ def _place_library_images(
 
     if trailer_local is not None and DownloadableResource.trailer in kinds:
         paths.trailer.parent.mkdir(parents=True, exist_ok=True)
-        _copy_into_library(trailer_local, paths.trailer)
+        _write_into_library(trailer_local, paths.trailer)
 
-    if extrafanart and DownloadableResource.extrafanart in kinds:
+    if extrafanart_targets and DownloadableResource.extrafanart in kinds:
         paths.extrafanart_dir.mkdir(parents=True, exist_ok=True)
-        for i, p in enumerate(extrafanart):
-            _copy_into_library(p, paths.extrafanart_dir / f"{i + 1}.jpg")
+        for name, p in extrafanart_targets:
+            _write_into_library(p, paths.extrafanart_dir / name)
 
-    # 叠加水印 (thumb / poster).
+    # 叠加水印 (thumb / poster). 无配置时按水印默认关闭处理.
     wm = config.watermark if config is not None else WatermarkConfig()
-    if wm.enabled and file_info is not None:
-        jpeg_quality = config.scraping.jpeg_quality if config is not None else 95
+    if config is not None and wm.enabled and file_info is not None:
+        jpeg_quality = config.scraping.jpeg_quality
         if paths.thumb.exists():
             apply_cover_watermarks_from_info(
                 paths.thumb,
@@ -397,8 +410,12 @@ async def _download_images_via_store(
     file_info: FileInfo | None,
     content_type: ContentType,
     watermark_dir: Path | None = None,
+    library: Library | None = None,
 ) -> None:
-    """优先用 Resource 已有文件; 缺失则现场 acquire."""
+    """优先用 Resource 已有文件; 缺失则现场 acquire.
+
+    剧照文件名在这里渲染: 补零宽度取决于本轮剧照数量, 只有拿到文件列表后才定得下来.
+    """
     thumb_local = None
     if DownloadableResource.thumb in kinds:
         thumb_urls = metadata.thumb_urls
@@ -421,12 +438,19 @@ async def _download_images_via_store(
             priority = list(extrafanart_by_site.keys())
             extrafanart = await store.acquire_extrafanart(extrafanart_by_site, priority, client)
 
+    # 名字与源文件成对落地: 文件名模板只能在这里渲染, 宽度取决于本轮张数.
+    extrafanart_targets: list[tuple[str, Path]] = []
+    if extrafanart:
+        template = library.extrafanart_name_template if library is not None else None
+        names = render_extrafanart_names(template or EXTRAFANART_NAME_TEMPLATE_DEFAULT, paths.context, len(extrafanart))
+        extrafanart_targets = list(zip(names, extrafanart, strict=True))
+
     await _place_library_images(
         paths,
         thumb_local=thumb_local,
         poster_local=poster_local,
         trailer_local=trailer_local,
-        extrafanart=extrafanart,
+        extrafanart_targets=extrafanart_targets,
         kinds=kinds,
         config=config,
         file_info=file_info,

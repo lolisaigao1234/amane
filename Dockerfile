@@ -2,7 +2,9 @@
 # Amane 元数据管理服务
 
 # --- 前端构建阶段 ---
-FROM node:26-slim AS web-builder
+# 前端产物与架构无关: 固定在建构机架构上跑, 否则 arm64 那一路要在 QEMU 下跑 node,
+# 会以 Illegal instruction 崩溃或静默挂死.
+FROM --platform=$BUILDPLATFORM node:26-slim AS web-builder
 WORKDIR /app/web
 RUN npm install -g pnpm@11
 # pnpm-workspace.yaml 含 allowBuilds; 必须在 install 前拷入, 否则 ERR_PNPM_IGNORED_BUILDS
@@ -15,8 +17,11 @@ RUN pnpm build
 FROM python:3.14-slim AS base
 WORKDIR /app
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+# 解释器由基础镜像提供, 禁止 uv 另下托管版本. .python-version 一并拷入, 让"镜像该给哪个
+# 小版本"成为显式请求: 基础镜像被换成 3.15 时会立刻失败, 而不是静默换解释器后照常出包.
+ENV UV_PYTHON_DOWNLOADS=never
 
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md .python-version ./
 COPY src ./src
 RUN uv sync --no-dev --frozen --no-editable
 

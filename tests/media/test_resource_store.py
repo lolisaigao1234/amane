@@ -2,11 +2,21 @@
 
 import asyncio
 from typing import TYPE_CHECKING, Any, ClassVar
+from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 
+from amane.db.models import Resource
 from amane.media import ResourceStore, UpscaleOutcome, derived_locator
-from amane.media.resource_store import RESOURCE_URL_PREFIX, _is_placeholder_url, internal_url_hash
+from amane.media.resource_store import (
+    EXTRAFANART_CONCURRENCY,
+    RESOURCE_URL_PREFIX,
+    _is_placeholder_url,
+    internal_url_hash,
+    unscaled_size,
+)
+from amane.net.egress import EgressPolicy
 from amane.net.http import RateLimiters, WebClient
 
 if TYPE_CHECKING:
@@ -253,6 +263,58 @@ class TestGetByUrlHash:
     async def test_missing_hash_returns_none(self, resource_store: ResourceStore):
         assert await resource_store.get_by_url_hash("deadbeefdeadbeef") is None
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url_hash",
+        [
+            "",
+            "%",
+            "*",
+            "?",
+            "..",
+            "ab%",
+            "ab_",
+            "DEADBEEFDEADBEEF",
+            "deadbeefdeadbee",
+            "deadbeefdeadbeef0",
+            "deadbeefdeadbeeg",
+        ],
+        ids=[
+            "empty",
+            "like-wildcard",
+            "glob-star",
+            "glob-question",
+            "parent",
+            "shard-like",
+            "shard-underscore",
+            "uppercase",
+            "short",
+            "long",
+            "non-hex",
+        ],
+    )
+    async def test_malformed_hash_returns_none(self, resource_store: ResourceStore, url_hash: str):
+        """形状不符一律当不存在: GLOB 的 `*` / `?` / `[` 与大小写都会让匹配越出该 hash 的分片."""
+        assert await resource_store.get_by_url_hash(url_hash) is None
+
+    @pytest.mark.asyncio
+    async def test_wildcard_does_not_reach_existing_record(self, resource_store: ResourceStore):
+        """库里有可命中的资源时, 通配输入也不能靠前缀把它取出来."""
+
+        async def producer(dest: Path) -> bool:
+            dest.write_bytes(b"img")
+            return True
+
+        res = await resource_store.acquire_derived("https://s/t.jpg", "crop", "0.7", producer)
+        assert res is not None
+        h = ResourceStore.url_hash(res.url)
+
+        for probe in ("%", "*", f"{h[:2]}%", f"{h[:2]}*", f"{h[:-1]}*"):
+            assert await resource_store.get_by_url_hash(probe) is None, probe
+
+        found = await resource_store.get_by_url_hash(h)
+        assert found is not None and found[0].url == res.url
+
 
 class TestInternalUrl:
     @pytest.mark.parametrize(
@@ -347,6 +409,10 @@ class _StubResponse:
         self.url = url
         self.content = content
         self.status_code = status
+        self.quit_now = None
+
+    async def aclose(self) -> None:
+        return
 
 
 class _StubSession:
@@ -376,6 +442,100 @@ def _stub_client(
     return client, session
 
 
+@pytest.mark.asyncio
+async def test_acquire_forwards_egress_policy(
+    resource_store: ResourceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """策略与上限必须原样到下载通道: 漏传等于端点上的限制静默失效."""
+    policy = EgressPolicy()
+    client = AsyncMock()
+    client.resolve_final_url = AsyncMock(return_value=_REQUEST)
+    client.download = AsyncMock(return_value=False)
+    monkeypatch.setattr(resource_store, "_compute_path", lambda url: tmp_path / "a.jpg")
+
+    assert await resource_store.acquire(_REQUEST, client, egress=policy, max_bytes=1024) is None
+
+    client.resolve_final_url.assert_awaited_once_with(_REQUEST, egress=policy)
+    kwargs = client.download.await_args.kwargs
+    assert kwargs["egress"] is policy
+    assert kwargs["max_bytes"] == 1024
+
+
+@pytest.mark.asyncio
+async def test_acquire_records_content_type(
+    resource_store: ResourceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """入库按内容写 MIME: 无后缀 URL 的图片不再记成通用二进制."""
+    url = "https://img.example.com/actor/12345"
+    client = AsyncMock()
+    client.resolve_final_url = AsyncMock(return_value=url)
+
+    async def download(_url: str, dest: Path, **_kwargs: object) -> bool:
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+        return True
+
+    client.download = AsyncMock(side_effect=download)
+    monkeypatch.setattr(resource_store, "_compute_path", lambda url: tmp_path / "resources" / "resource.bin")
+
+    assert await resource_store.acquire(url, client) is not None
+    record = await resource_store.get_by_url(url)
+    assert record is not None
+    assert record.mime_type == "image/png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "image_only", "stored"),
+    [
+        (b"<html>challenge</html>", True, False),
+        (b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00", True, False),  # 能识别, 但不是图片
+        (b"", True, False),
+        (b"\x89PNG\r\n\x1a\n" + b"\x00" * 8, True, True),
+        (b"<html>challenge</html>", False, True),  # 缺省不限制内容类型 (刮削下载)
+    ],
+)
+async def test_acquire_image_only(
+    resource_store: ResourceStore, monkeypatch: pytest.MonkeyPatch, content: bytes, image_only: bool, stored: bool
+):
+    """``image_only`` 下非图片内容不写入记录、不保留文件; 缺省时照常写入."""
+    client, _ = _stub_client(monkeypatch, final_url=_REQUEST, content=content)
+    dest = resource_store._compute_path(_REQUEST)
+
+    path = await resource_store.acquire(_REQUEST, client, image_only=image_only)
+
+    assert (path is not None) is stored
+    assert (await resource_store.get_by_url(_REQUEST) is not None) is stored
+    assert dest.exists() is stored
+    assert _siblings(dest) == []
+
+
+@pytest.mark.asyncio
+async def test_derived_mime_follows_content(resource_store: ResourceStore):
+    """派生资源同样按内容写类型; 盘上字节被换掉后重跑并覆盖记录."""
+    url = "https://s/derived.jpg"
+
+    async def png(dest: Path) -> bool:
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return True
+
+    first = await resource_store.acquire_derived(url, "crop", "0.7", png)
+    assert first is not None
+    assert first.mime_type == "image/png"
+
+    # 盘上字节不再是记录所指的那份, 下一次调用必须重跑 producer.
+    resource_store.full_path(first).write_bytes(b"stale")
+
+    async def jpeg(dest: Path) -> bool:
+        dest.write_bytes(b"\xff\xd8\xff\xe0")
+        return True
+
+    second = await resource_store.acquire_derived(url, "crop", "0.7", jpeg)
+    assert second is not None
+    saved = await resource_store.get_by_url(first.url)
+    assert saved is not None
+    assert saved.mime_type == "image/jpeg"
+
+
 _REQUEST = "https://pics.dmm.co.jp/digital/video/mide00030/mide00030pl.jpg"
 _PLACEHOLDER = "https://pics.dmm.com/mono/movie/n/now_printing/now_printing.jpg"
 
@@ -386,6 +546,7 @@ class TestPlaceholderRedirect:
         [
             (_PLACEHOLDER, True),
             ("https://imgsrc.dmm.com/pics/mono/movie/n/now_printing/now_printing.jpg?h=800&w=800", True),
+            ("https://cdn.up-timely.com/noimage.png", True),
             (_REQUEST, False),
             # 只匹配路径, 查询串里的同名字样不算
             ("https://pics.dmm.com/redirect?to=/now_printing/now_printing.jpg", False),
@@ -418,6 +579,105 @@ class TestPlaceholderRedirect:
         record = await resource_store.get_by_url(_REQUEST)
         assert record is not None
         assert record.size == resource_store.full_path(record).stat().st_size
+
+
+class TestUnscaledSize:
+    """判裁切取的尺寸: 盘上那份是超分后的字节, 按记录的倍率除回超分前."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("meta", "image", "expect"),
+        [
+            ({"sr": {"scale": 2}}, (200, 120), (100, 60)),  # 正常整除
+            ({"sr": {"scale": 4}}, (1252, 1908), (313, 477)),  # 奇数尺寸也精确除回
+            ({"sr": {"model": None, "scale": 2}}, (200, 120), (100, 60)),  # 旧格式 model:null 仍有 scale
+            ({"sr": {"scale": 0}}, (200, 120), (200, 120)),  # 倍率非正: 退回盘上
+            ({"sr": {"scale": -2}}, (200, 120), (200, 120)),  # 负倍率同样退回
+            ({"sr": {"tool": "waifu2x"}}, (200, 120), (200, 120)),  # 缺倍率: 退回盘上
+            ({"sr": "garbage"}, (200, 120), (200, 120)),  # 存量脏值: sr 非 dict, 按未记处理
+            ({}, (200, 120), (200, 120)),  # 从未超分
+            ({"sr": {"scale": 500}}, (200, 120), (200, 120)),  # 除回得 0: 数据脏, 退回盘上
+        ],
+    )
+    async def test_divides_by_scale_then_falls_back_to_disk(
+        self,
+        tmp_path: Path,
+        meta: dict[str, Any],
+        image: tuple[int, int],
+        expect: tuple[int, int],
+    ) -> None:
+        src = tmp_path / "resources" / "img.jpg"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", image, "blue").save(src)
+        record = Resource(url="https://s/i.jpg", file_path="img.jpg", meta=meta)
+
+        assert unscaled_size(record, src) == expect
+
+    @pytest.mark.asyncio
+    async def test_corrupt_file_has_no_size(self, tmp_path: Path) -> None:
+        """读不出尺寸 (破损图) 时返回 None, 由调用方按无判据处理, 不退回假尺寸."""
+        src = tmp_path / "resources" / "img.jpg"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(b"not-an-image")
+        record = Resource(url="https://s/i.jpg", file_path="img.jpg", meta={"sr": {"scale": 2}})
+
+        assert unscaled_size(record, src) is None
+
+
+class TestExtrafanartConcurrency:
+    """剧照按站点整批下载, 每张写完都要借连接落记录; 不设上限时一个站点就能占满连接池."""
+
+    @pytest.mark.asyncio
+    async def test_bounds_inflight_downloads(
+        self, resource_store: ResourceStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """在途下载数不超过上限: 并发度即连接占用的上界, 同进程的整理不必排队等连接."""
+        client = AsyncMock()
+        client.resolve_final_url = AsyncMock(side_effect=lambda url, **_: url)
+        inflight = 0
+        peak = 0
+
+        async def download(url: str, dest: Path, **_kwargs: object) -> bool:
+            nonlocal inflight, peak
+            inflight += 1
+            peak = max(peak, inflight)
+            await asyncio.sleep(0.05)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"jpeg-bytes")
+            inflight -= 1
+            return True
+
+        client.download = AsyncMock(side_effect=download)
+        urls = [f"https://img.example.com/still/{i}.jpg" for i in range(EXTRAFANART_CONCURRENCY * 3)]
+
+        paths = await resource_store.acquire_extrafanart({"dmm": urls}, ["dmm"], client)
+
+        assert len(paths) == len(urls)
+        assert peak <= EXTRAFANART_CONCURRENCY
+        assert peak > 1  # 上限是限流不是串行: 改成 1 时上一行仍绿, 这一行才钉得住
+
+    @pytest.mark.asyncio
+    async def test_failed_site_falls_through_to_next(self, resource_store: ResourceStore) -> None:
+        """本站全失败才换下一个站点; 并发上限不改变站点顺序与「有结果即停」."""
+        client = AsyncMock()
+        client.resolve_final_url = AsyncMock(side_effect=lambda url, **_: url)
+
+        async def download(url: str, dest: Path, **_kwargs: object) -> bool:
+            if "bad" in url:
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"jpeg-bytes")
+            return True
+
+        client.download = AsyncMock(side_effect=download)
+        urls_by_site = {
+            "dmm": ["https://img.example.com/bad/1.jpg"],
+            "javdb": ["https://img.example.com/ok/2.jpg", "https://img.example.com/ok/3.jpg"],
+        }
+
+        paths = await resource_store.acquire_extrafanart(urls_by_site, ["dmm", "javdb"], client)
+
+        assert len(paths) == 2
 
 
 def _siblings(dest: Path) -> list[Path]:

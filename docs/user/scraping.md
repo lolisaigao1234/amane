@@ -98,13 +98,22 @@
 | dmm | dmm.co.jp (FANZA) | 有码、素人、动漫 | | 有码权威来源, 字段齐全 (含剧情、导演、评分、剧照与高清封面) |
 | javdb | javdb.com | 全部七种类型 | :material-check: | 中文标题, 不提供剧情; 无码影片需要登录 Cookie, 见 [站点登录](network.md#credentials) |
 | javbus | javbus.com | 有码、无码、素人 | | 不提供剧情; 欧美目录不可用 |
-| official | Will / Outvision 等制作商官网 | 有码 | | 按番号前缀匹配制作商官网, 匹配不到时不发出请求; 可在站点配置的「制作商路由」中按前缀指定 |
+| official | Will / Outvision 等制作商官网 | 有码 | | 按番号前缀匹配制作商官网, 匹配不到时不发出请求; 提供剧情、导演与剧照; 可在站点配置的「制作商路由」中按前缀指定 |
 | avsox | avsox.click | 无码 | | 无码专站 |
+| h4610 | h4610.com | 无码 | | 同模板三站 (h4610、c0930、h0930) 各自编号, 同一站内 id 在三站是不同影片 |
+| heyzo | heyzo.com | 无码 | | 自营无码厂牌; 预告片是 HLS; 不提供时长与竖版海报, 提供公开剧照 |
+| c0930 | c0930.com | 无码 | | 同上 |
+| h0930 | h0930.com | 无码 | | 同上 |
 | freejavbt | freejavbt.com | 无码、FC2、国产、欧美 | | 覆盖面宽, 位于链尾; 不提供制作商与发行商 |
+| 1pondo | 1pondo.tv | 无码 | | 一本道官网; 提供无码预告片、原生竖版海报与公开剧照; 番号形如 `112226_001` |
+| caribbeancom | caribbeancom.com | 无码 | | カリビアンコム官网; 提供无码预告片、原生竖版海报与公开剧照; 番号形如 `112226-001` |
+| 10musume | 10musume.com | 无码 | | 天然むすめ官网; 提供无码预告片、原生竖版海报与公开剧照; 番号形如 `112226_01` |
+| pacopacomama | pacopacomama.com | 无码 | | パコパコママ官网; 提供无码预告片与公开剧照, 没有竖版海报; 番号形如 `112126_100` |
+| muramura | muramura.tv | 无码 | | ムラムラ官网; 提供无码预告片; 番号形如 `112126_1276` |
 | fc2ppvdb | fc2ppvdb.com | FC2 | | 可能被 Cloudflare 拦截, 拦截时由后续站点补位 |
 | fc2 | adult.contents.fc2.com | FC2 | | FC2 官方市场; 已下架的商品视为无此番号 |
 | airav | airav.io | FC2、国产 | | 中文标题 |
-| iqqtv | iqq5.xyz | 国产 | | 国产第一来源; 按「字段语言偏好」请求对应语言的页面 |
+| iqqtv | iqqbl.com | 国产 | | 国产第一来源; 按「字段语言偏好」请求对应语言的页面 |
 | mgstage | mgstage.com | 素人 | | 素人第一来源; 素人影片不记录站内化名为演员 |
 | theporndb | theporndb.net | 欧美 | :material-check: | 需要 API Token, 未填写时跳过; 有媒体文件时按文件指纹匹配 |
 | getchu | getchu.com | 动漫 | | 动漫第一来源 |
@@ -113,10 +122,10 @@
 | javlibrary | javlibrary.com | | | 经常出现 Cloudflare 验证页 |
 | avbase | avbase.net | | :material-check: | 受 Cloudflare 保护, 通常需要 [浏览器渲染](network.md#browser) |
 | xcity | xcity.jp | | | 内容与 DMM 重叠 |
-| prestige | prestige-av.com | | | 单一制作商; 对每个番号都会发出多次请求 |
+| prestige | prestige-av.com | | | 单一制作商; 带特典的版本与通常版视为同一部影片; 首次刮削会先下载站点商品目录 |
 | faleno | faleno.jp | | | 单一制作商, 含 maryGOLD 与 JimmyScandal |
 | dahlia | dahlia-av.jp | | | 单一制作商 |
-| giga | giga-web.jp | | | 单一制作商; 自动完成年龄确认, 同一时刻只处理一个请求; 不提供标签 |
+| giga | giga-web.jp | | | 单一制作商; 自动完成年龄确认, 同一时刻只处理一个请求 |
 | kin8 | kin8tengoku.com | | | 单一制作商, 番号形如 `KIN8-1234`, 类型为欧美 |
 | fc2club | fc2club.top | | | 跳转镜像, 访问不稳定 |
 
@@ -145,7 +154,7 @@
 | 类型 | 默认路由 |
 |------|----------|
 | 有码 | dmm → javdb → javbus → official |
-| 无码 | javdb → javbus → avsox → freejavbt |
+| 无码 | javdb → javbus → avsox → freejavbt → 1pondo → caribbeancom → 10musume → pacopacomama → muramura → h4610 → c0930 → h0930 → heyzo |
 | FC2 | javdb → fc2ppvdb → fc2 → freejavbt → airav |
 | 国产 | iqqtv → javdb → airav → freejavbt |
 | 素人 | mgstage → dmm → javdb → javbus |
@@ -194,10 +203,10 @@
 
 「刮削时下载」决定刮削时下载到本地的图片类型, 默认为封面、海报、剧照. 预告片文件较大, 默认不下载. 未下载的封面、海报、剧照在打开影片详情页时按需下载.
 
-海报缺失或明显偏矮时, 从封面右侧裁切生成海报:
+海报缺失或明显偏矮时, 从封面右侧裁切生成海报. 该功能仅有码与无码生效: 其余类型的来源通常只提供横版场景图或非夹页封面, 裁切结果不可靠.
 
 - 「裁切海报」开启时生效.
-- 已有海报的高度不低于封面高度 × 「海报裁切跳过阈值比例」时不裁切.
+- 已有海报的高度不低于封面高度 × 「海报裁切跳过阈值比例」时不裁切. 按海报优先级顺序逐张比较, 取第一张够高的; 封面与海报都按超分前的尺寸算.
 - 裁切宽高比为「海报裁切比例」.
 
 裁切结果不满意时可以在影片详情页手动裁切, 见 [片库与浏览](browse.md).
@@ -251,6 +260,7 @@
 - **手动刮削**: 演员详情页的「刮削」菜单 (可选「强制刮削」), 演员列表的批量刮削.
 - **刮削本页空缺**: 演员列表中刮削当前页生日、身高与头像均为空的演员.
 - **重新刮削**: 重新刮削任务的范围勾选「演员」.
+- **自动推送**: 「演员刮削 → 自动推送」开启后, 演员刮削成功会提交一个只包含该演员的「推送演员」任务, 把资料与头像写入媒体服务器上已有的同名人物. 默认关闭, 且需要先在「设置 → 媒体服务器」中完成配置. 见 [人物推送](media-server.md#push).
 
 ### 资料来源与头像来源
 
@@ -281,7 +291,7 @@ wikipedia 来源先在 Wikidata 中检索演员, 只采用描述或职业属于�
 
 ### gfriends 头像
 
-gfriends 从「gFriends 仓库」读取头像索引, 索引缓存在数据目录中. 访问 GitHub 受限时, 可以把仓库地址改为镜像, 或为 gfriends 配置站点代理 (见 [网络与站点访问](network.md#proxy)).
+gfriends 从「gFriends 仓库」读取头像索引, 索引缓存在数据目录中, 每天与上游比对一次; 内容没有变化时不重新下载, 上游新增的头像最多延迟一天; 比对或下载失败时继续使用旧索引, 稍后重试. 访问 GitHub 受限时, 可以把仓库地址改为镜像, 或为 gfriends 配置站点代理 (见 [网络与站点访问](network.md#proxy)).
 
 ## LLM 翻译 {#llm}
 
@@ -391,7 +401,7 @@ r18dev 是离线数据源: r18.dev 以 PostgreSQL 数据包的形式发布完整
 | 设置项 | 默认 | 说明 |
 |--------|------|------|
 | 刮削时下载 | 封面、海报、剧照 | 见 [图片下载](#images) |
-| 裁切海报 | 开启 | 从封面裁切生成海报 |
+| 裁切海报 | 开启 | 从封面裁切生成海报, 仅有码与无码生效 |
 | 海报裁切比例 | 0.7 | 裁切海报的宽高比, 范围 0.3–1.0 |
 | 海报裁切跳过阈值比例 | 0.9 | 已有海报与封面高度之比达到该值时不裁切, 范围 0.5–1.0 |
 | 类型路由 | 见 [类型路由](#content-routes) | 每种类型请求的站点与默认顺序 |
@@ -422,6 +432,7 @@ r18dev 是离线数据源: r18.dev 以 PostgreSQL 数据包的形式发布完整
 | 头像来源优先级 | gfriends | 头像来源的顺序 |
 | 下载头像 | 开启 | 把头像下载到本地 |
 | 自动刮削 | 开启 | 影片刮削时自动刮削尚未刮削过的演员 |
+| 自动推送 | 关闭 | 演员刮削成功后, 把该演员推送到媒体服务器, 见 [人物推送](media-server.md#push) |
 | gFriends 仓库 | `https://github.com/gfriends/gfriends` | gFriends GitHub 仓库地址 |
 
 ### 设置 → LLM 翻译

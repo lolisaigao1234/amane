@@ -22,8 +22,9 @@ TOML 格式:
     responses = [{ url_contains = "...", method = "post_json", file = "response.json" }]
     expected_none = true                   # 可选: 期望 fetch() 返回 None (空搜索 / 未配凭据)
 
-    responses 项默认走 get_text; method = "post_text" / "post_json" / "get_json" 换通道,
-    method = "request" 是低层 ``web_client.request`` 的应答 (无正文, 用 set_cookie 给响应头).
+    responses 项默认走 get_text; method = "post_text" / "post_json" / "get_json" / "get_bytes" 换通道
+    (get_bytes 的夹具 .gz 后缀会解压), method = "request" 是低层 ``web_client.request`` 的应答
+    (无正文, 用 set_cookie 给响应头). 给出 status 表示该地址以该 HTTP 状态码失败, 此时可省 file.
 
     [scrape.expected]                     # 字段断言 (fetch 段同)
     field = value                         # 精确匹配
@@ -41,6 +42,7 @@ import pytest
 from amane.config import SiteConfig
 from amane.crawlers import registry
 from amane.crawlers.models import SearchQuery
+from amane.parsing import ContentType
 
 from .driven import (
     assert_expected,
@@ -103,7 +105,16 @@ async def test_crawler_fetch(case_id: str, toml_path: Path) -> None:
 
     build_mock(mock_web, toml_path.parent, fetch_cfg["responses"])
 
-    result = await call_step(crawler.fetch(SearchQuery(fetch_cfg["number"])), fetch_cfg)
+    # content_type 与 file_path 由 Handler 在真实刮削时填入 (handlers/scrape.py); 夹具声明它们, 否则测的是回退路径.
+    content_type = ContentType(fetch_cfg["content_type"]) if fetch_cfg.get("content_type") else None
+    # file_hash 同理: 走指纹的来源要先声明它, 否则测不到那条分支.
+    query = SearchQuery(
+        fetch_cfg["number"],
+        fetch_cfg.get("file_path"),
+        file_hash=fetch_cfg.get("file_hash"),
+        content_type=content_type,
+    )
+    result = await call_step(crawler.fetch(query), fetch_cfg)
     if fetch_cfg.get("expected_error"):
         return
     if fetch_cfg.get("expected_none"):

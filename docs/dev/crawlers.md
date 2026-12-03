@@ -17,8 +17,8 @@ CrawlerFactory (缓存实例)
 
 爬虫异步并发安全. `SiteConfig` 在构造期注入, `__init__` 内合并 profile 默认与用户配置, 子类直接使用 `self.base_url` / `self.cookies`; 实例可缓存, 仅配置变化时重建工厂.
 
-- 演员站与影片站共用 HttpClient / 限速; 实现位于 `crawlers/actor/`, 只注册 `actor_registry` (可以不在影片 `registry`). **双料站**指同一 `SiteName` 在影片 / 演员注册表各有一个类并共用 `site_config`; 不允许在 `site_roles` 中手写双料名单.
-- gFriends 额外依赖 `data_dir` (Filetree 缓存) 与 `actor_scraping.gfriends_repo`.
+- 演员站与影片站共用 HttpClient / 限速; 实现位于 `crawlers/actor/`, 只注册 `actor_registry` (可以不在影片 `registry`). **双料站**指同一 `SiteName` 在影片 / 演员注册表各有一个类并共用 `site_config`; 不允许在 `site_roles` 中手写双料名单. 两个类的入口主机可以不同 (theporndb 影片走 REST 主机、演员走 GraphQL 主机), 两边的入口主机都必须限速.
+- gFriends 额外依赖 `data_dir` (Filetree 索引缓存与 ETag 记录) 与 `actor_scraping.gfriends_repo`. 校验或下载失败时沿用旧索引并在退避间隔内不重发请求, 上游不可达时不允许每个演员各触发一次超时; ETag 必须随索引一起写, 索引没写成却更新 ETag, 下一次比对会误判为未变化.
 - **能力声明**位于 `CrawlerProfile`: 演员爬虫必须显式给出 `capabilities` (`ACTOR_PROFILE` / `ACTOR_IMAGE`) 与 `genders`; 影片爬虫空 `capabilities` 视为 `film_metadata`. 行为开关一律写在 `traits` (取值见 `SourceTrait`), 与「来源提供什么」分开: `needs_partial` 表示依赖前序聚合结果, 排在第二段执行; `multi_language` 表示消费 `FetchOptions.language`; `uses_file_hash` 表示刮削前需要文件指纹 (扫描不读取文件内容). `site_roles` 只从两个注册表推导配置 schema 用的站点列表 (档案序 = 注册序); 聚合引擎只对声明 `multi_language` 的站点展开 `(site, lang)` 节点. Handler 按 `Actor.gender` 对 `profile().genders` 裁站, 见 [task-system.md](task-system.md). 影片来源的这些声明经 `CrawlerProfile.to_descriptor()` 进入来源目录, 刮削只读目录, 不读实例的 profile; 演员来源不进入目录.
 
 DLsite 使用 `dlsite_async.DlsiteAPI.get_work` 解析 RJ 视频元数据,
@@ -28,7 +28,7 @@ DLsite 使用 `dlsite_async.DlsiteAPI.get_work` 解析 RJ 视频元数据,
 
 ## 影片出演者
 
-`MediaMetadata.actors` 是 `list[FilmActor]` (`name` + `gender`); 站点级 raw 快照与旧形态经 validator 收成 `gender=unknown`. 名单语义能判定性别时爬虫必须写出 `female` / `male`, 栏位无法判定则保持 `unknown`. 聚合锁定与落库填空见 [data-model.md](data-model.md).
+`MediaMetadata.actors` 是 `list[FilmActor]` (`name` + `gender`); 站点级 raw 快照与旧形态经 validator 收成 `gender=unknown`. 名字在 `FilmActor` 与 `ActorMetadata` 构造时收成落库取值 (`parsing/actor_name.py::normalize_actor_name`): 去掉尾部无码注记, 再按空白切段, 只在拼音文字姓名的名与姓之间保留空格 (前一段是拼音文字且后一段以字母开头; 东亚姓名与「Miu Aikawa 2世」这类后接东亚后缀的拼音文字姓名按段各自判定). 两个模型同一口径, 影片出演名与演员档案名才落到同一个实体上. 名单语义能判定性别时爬虫必须写出 `female` / `male`, 栏位无法判定则保持 `unknown`. 聚合锁定与落库填空见 [data-model.md](data-model.md).
 
 ## 片商与发行商
 
@@ -36,11 +36,11 @@ DLsite 使用 `dlsite_async.DlsiteAPI.get_work` 解析 RJ 视频元数据,
 
 ## Crawler 基类
 
-`crawlers/base.py::Crawler` 是 Template Method: 公开 `fetch()` (负责日志; HTTP / 拦截失败冒泡 `SourceError`), 子类实现 `_search` (番号 → URL) 与 `_scrape` (URL → `MediaMetadata`); 特殊源可直接 override `fetch()`. `profile()` 类方法给出内置来源 ID / `base_url` / 能力与性别 / 可选 cookies 与限速 URL; `__init__` 在 `profile()` 之后自动合并配置, 子类不得再次调用. 外部来源不要求继承 `Crawler`, 契约见 [plugins.md](plugins.md).
+`crawlers/base.py::Crawler` 是 Template Method: 公开 `fetch()` (负责日志; HTTP / 拦截失败冒泡 `SourceError`), 子类实现 `_search` (番号 → URL) 与 `_scrape` (URL → `MediaMetadata`); 特殊源可直接 override `fetch()`. `_search` 交出的地址只服务取详情, 与面向用户的 `source_url` 是两回事: 后者必须是浏览器可读的详情页, 没有可读页面的来源不给链接, 不退回接口地址. `profile()` 类方法给出内置来源 ID / `base_url` / 能力与性别 / 可选 cookies 与限速 URL; `__init__` 在 `profile()` 之后自动合并配置, 子类不得再次调用. 外部来源不要求继承 `Crawler`, 契约见 [plugins.md](plugins.md).
 
 ## 连通性探测
 
-`Crawler.check_connectivity` / `ActorCrawler.check_connectivity` 是「网络检测」页的逐来源探测点, 缺省 GET `base_url` 并带上已合并的 cookies 与 headers, 与刮削同用一条 HTTP 通道 (代理 / 指纹 / 限速 / 同源 Referer), 判定复用 `net/errors.py` 的拦截分类. **实际入口不是 `base_url` 的来源必须覆盖它**, 否则会把「入口 404 / 是 API 端点」误报成不可达; 缺凭据的来源返回 `SKIPPED` 并给出 `SkipReason`. 探测是单次尝试 (重试只会把同一个结论拖长), 编排与端点见 [api.md](api.md) 的 `/network/check`.
+`Crawler.check_connectivity` / `ActorCrawler.check_connectivity` 是「网络检测」页的逐来源探测点, 缺省 GET `base_url` 并带上已合并的 cookies 与 headers, 与刮削同用一条 HTTP 通道 (代理 / 指纹 / 限速 / 同源 Referer), 判定复用 `net/errors.py` 的拦截分类. **入口不是 `base_url`、或失效域名仍回 200 跳转壳的来源必须覆盖它**: 前者否则误报不可达 (入口 404 / 是 API 端点), 后者否则误报可达; 缺凭据的来源返回 `SKIPPED` 并给出 `SkipReason`. 探测是单次尝试 (重试只会把同一个结论拖长), 编排与端点见 [api.md](api.md) 的 `/network/check`.
 
 ## 番号入参
 
@@ -59,10 +59,22 @@ DLsite 使用 `dlsite_async.DlsiteAPI.get_work` 解析 RJ 视频元数据,
 
 站点检索是模糊匹配, 与「哪条结果算命中」有关的比对都由爬虫自行处理:
 
-- 番号: 站内 ID 带 `-` 时, 入参 `HEYZO-3607` 与 `HEYZO3607` 都应能对上 (大小写, 短横线与空格不参与比对). 不允许把 `_` 改写为 `-`, 除非该站把两种当成同一部. 欧美日期号 (`Studio.YY.MM.DD`) 的年份 2 位与 4 位写法, 以及 FC2 的 `FC2-PPV-<id>` 与 `FC2-<id>` (官方电子市场只写带 `PPV` 的写法, 索引站多写不带的写法), 都视为同一番号. 比对与归一用 `crawlers/parsing.py` 的 `fold_number` / `is_same_number` / `fc2_article_id` / `leading_token`.
+- 番号: 站内 ID 带 `-` 时, 入参 `HEYZO-3607` 与 `HEYZO3607` 都应能对上 (大小写, 短横线与空格不参与比对). 两侧都带短横线时位置须一致, 折叠后同串不算命中. 不允许把 `_` 改写为 `-`, 除非该站把两种当成同一部. 欧美日期号 (`Studio.YY.MM.DD`) 的年份 2 位与 4 位写法, 以及 FC2 的 `FC2-PPV-<id>` 与 `FC2-<id>` (官方电子市场只写带 `PPV` 的写法, 索引站多写不带的写法), 都视为同一番号. 比对与归一用 `crawlers/parsing.py` 的 `fold_number` / `is_same_number` / `fc2_article_id` / `leading_token`.
 - 检索形态: 站内写法省略番号开头的数字段时比对放宽到「仅差数字段」, 由 `select_number_index` 取条目 (精确优先, 仅差数字段者唯一时才取). 检索词与 URL 随形态而变的来源按 `crawlers/parsing.py::number_variants` 逐个形态尝试, 命中即止; 候选只由 FC2 的两种写法, 站点省略的数字段与素人系标签 (`parsing/file_info.py::SUREN_LABELS`) 三处产生. 已知站内只写某一种写法的来源把该写法排在首位 (如 airav 的 `FC2-PPV-<id>`), 少发一次请求.
 - 演员: 检索行或实体的名字 (含别名) 与查找名相等才算命中, 用 `normalize_name` / `fold_name` / `is_same_name`; 站内的注记括号, 拆名规则由各站自行剥离.
-- 确认不了的结果视为该来源无此番号 / 无此演员, 不允许回退首条. 站点特例见 [content-routes.md](content-routes.md).
+- 确认不了的结果视为该来源无此番号 / 无此演员, 不允许回退首条. 检索列表命中不构成确认: 重定向对爬虫不可见, 站点可能把入参转到相近番号的另一部, 因此跳转后的详情页须再按页面自报的番号 (`canonical`) 确认一次. 站点特例见 [content-routes.md](content-routes.md).
+- 未命中的记法: 站点明确回答「没有这个番号」(404 / 空结果) 是未命中, 返回 `None`; 只有取不到答复 (超时 / 5xx / 拦截页) 才是来源失败并冒泡 `SourceError`. 多候选逐个尝试时, 全部候选「不存在」不构成失败, 不得把最后一个 `RequestError` 当作来源结果抛出.
+- 站点私有形态: 站内番号特有的前后缀只在来源内剥离, 不进入 `parsing.py` 的跨来源判等与 `number_variants`; 还原成番号后再交给 `number_match` / `select_number_index` 核对. 同一来源的检索与详情共用同一套还原与取舍规则, 否则详情产出的 `number` 与检索用的键会分叉.
+
+## 来源自建索引
+
+站点本身提供全量目录时, 来源可以在实例内缓存一份索引, 用它替代逐个候选探测:
+
+- **回退顺序**: 索引命中 → 直连候选 → 检索接口兜底. 索引未就绪 (首次拉取中 / 拉取失败退避中) 时直接落到后两档, 索引不可用不允许让整个来源失效.
+- **缓存位置**: 挂在该来源的爬虫实例上. 工厂热重载会重建实例, 索引随之丢弃并重新拉取; 索引只服务这一个来源, 放进程级会与热重载和配置切换脱节.
+- **刷新**: 到期重新拉取; 失败时保留旧索引并退避, 不清空. 首次拉取失败同样退避, 否则每个刮削请求各付一次超时.
+- **解析**: 大正文的解析与建模搬到 `asyncio.to_thread`, 不让它阻塞事件循环; 内存里只保留检索要用的字段, 正文用完即释放.
+- **连通性探测不取索引**: 索引正文按 MB 计, 探测与逐站点重试都付不起, 探测仍落在与索引同 host 的轻量端点上.
 
 ## HTTP 层
 
@@ -94,18 +106,20 @@ DLsite 使用 `dlsite_async.DlsiteAPI.get_work` 解析 RJ 视频元数据,
 
 Cloudflare managed challenge 只能执行 JS 越过, 因此受保护的来源由 `HttpClient` 的渲染路径经由浏览器: 后端由 `network.browser.backend` (`off` / `patchright` / `camoufox` / `bsk` / `solver`) 选择, 来源按 `SiteConfig.use_browser` 三档路由 (设置页可编辑): `auto` (默认) 先直连, 首次命中 `classify_block` 的 `cloudflare_challenge` 后该来源改用浏览器并保持; `always` 一律渲染; `off` 一律直连. `SiteConfig.browser_backend` 覆盖后端 (`off` 显式禁用; 可空枚举没有 UI 回退项, 覆盖只经 TOML/API 设置), 只在改用浏览器后生效; 仅 `always` 在无可用后端时于构造期告警. 判定集中在 `crawlers/http.py::RenderPolicy`, `get_html` 与基类 `check_connectivity` 共用; 渲染时本地引擎与 bsk 支持 `wait_for` 等元素可见, solver 不转发; 网络静默只在本地引擎上等 (状态式查询, 上限 3s); `get_text` / `get_json` / `get_bytes` / `download` 仍直连 (浏览器后端只产出渲染后的 HTML, solver 同样不返回正文字节: 二进制下载没有浏览器回退, 被拦时只由指纹轮换处理), 自定义 `check_connectivity` 自选传输. 输出仍按 `net/errors.py::classify_block` 判定拦截, 后端自身的失败以 `RequestFailure.reason` 表达——挑战未解决归为 `cloudflare_challenge`, 不因缺少正文退化成通用错误.
 
-同一来源的连续请求复用同一个浏览器 context (solver 复用同名会话); 引擎惰性启动, camoufox 浏览器二进制在首次启动时下载, 空闲及进程退出 / 热重建时释放. 浏览器池只在 `network.browser` / `proxy` 变化时重建, 其余热重载保留已解决的 clearance; solver 经注入的 `WebClient` 出站, 地址来自 `network.browser.solver_url`, 不允许暴露到公网. FlareSolverr 的会话就是 solver 服务里的一张浏览器标签, 同一会话的并发页面请求会互相覆盖导航, 导致所有调用方读到同一份正文, 且以成功响应返回, 因此同一来源的并发渲染在 `SolverBackend` 里按会话排队. bsk 后端经 `bsk` CLI 驱动用户自装且已连接的浏览器, 要求 0.4.0 及以上: 0.4 起默认开启共享控制, 除空白标签页的首次导航外, 改动页面的命令都要带 `cooperate sync` 返回的一次性上下文. 因此每个请求各开一张标签页, 正文只走只读命令, 只有写 cookie 与点 Turnstile 取一次上下文; 取完即关, 关不掉时靠标签页数上限轮换会话. 会话只在实体消失或扩展断连时重建, 单个动作被拒直接上报; cookie 写入失败只冷却该组合, 不换会话也不永久放弃. 没有 cookie 与请求头注入, cookie 只能在目标域上用页面上下文写入; 扩展注入的样式节点在返回前剥掉. 浏览器侧只有事件式等待, `wait-for-navigation` 等的是之后的生命周期事件, 导航里等静默又会把提交与静默绑进同一个时限, 所以 bsk 不提供网络静默等待, 需要就绪时传 `wait_for`. 连接多个或扩展与 daemon 版本不匹配时探测即判不可用; 协议下限在宿主 Job 受限时探测不到, 要等前台 daemon 起来才生效 — 该场景由后台自己拉起 `bsk daemon start --foreground`, 进程随服务结束.
+同一来源的连续请求复用同一个浏览器 context (solver 复用同名会话); 引擎惰性启动, camoufox 浏览器二进制在首次启动时下载, 空闲及进程退出 / 热重建时释放. 浏览器池只在 `network.browser` / `proxy` 变化时重建, 其余热重载保留已解决的 clearance; solver 经注入的 `WebClient` 出站, 地址来自 `network.browser.solver_url`, 不允许暴露到公网. FlareSolverr 的会话就是 solver 服务里的一张浏览器标签, 同一会话的并发页面请求会互相覆盖导航, 导致所有调用方读到同一份正文, 且以成功响应返回, 因此同一来源的并发渲染在 `SolverBackend` 里按会话排队. bsk 后端经 `bsk` CLI 驱动用户自装且已连接的浏览器, 要求 0.4.0 及以上: 0.4 起默认开启共享控制, 除空白标签页的首次导航外, 改动页面的命令都要带 `cooperate sync` 返回的一次性上下文. 因此每个请求各开一张标签页, 正文只走只读命令; 写 cookie、点 Turnstile 与关标签页各取一次上下文, 0.4.1 起关页与脚本执行还必须带这次同步的观察 ID. 取完即关: 观察在往返途中失效时重取一次再关, 页面不可同步 (共享控制的观察面不可用, 关页必然被拒) 时停掉会话, 连 Agent Window 与其中的标签页一起收掉 — 还有请求在等这个会话时只标记待回收, 由下一次取页前轮换. 会话只在实体消失或扩展断连时重建, 单个动作被拒直接上报; cookie 写入失败只冷却该组合, 不换会话也不永久放弃. 没有 cookie 与请求头注入, cookie 只能在目标域上用页面上下文写入; 扩展注入的样式节点在返回前剥掉. 浏览器侧只有事件式等待, `wait-for-navigation` 等的是之后的生命周期事件, 导航里等静默又会把提交与静默绑进同一个时限, 所以 bsk 不提供网络静默等待, 需要就绪时传 `wait_for`. 连接多个或扩展与 daemon 版本不匹配时探测即判不可用; 协议下限在宿主 Job 受限时探测不到, 要等前台 daemon 起来才生效 — 该场景由后台自己拉起 `bsk daemon start --foreground`, 进程随服务结束.
 
 改用浏览器的来源 (auto 切换后或 always) 实际入口不是 `base_url` 时必须覆盖 `check_connectivity` (如 minnano 探测 `search_result.php`), 否则首页可达会掩盖入口不可达. 插件来源没有浏览器入口, 始终使用 HTTP. `browser` 可选依赖不随 Docker 与桌面打包分发, 这两处只能用 `solver`, 或由用户自装 `bsk` 与浏览器扩展.
 
 ## 外部 API 读模型
+
+评分量表由来源声明: `MediaMetadata.score` 是站点原分, `score_max` 是它的满分 (缺省按十分制); 聚合据此换算为十分制后写入 `scores`, `raw` 保留原分与满分. 新来源必须声明与本来源页面一致的满分, 否则评分会按十分制原样入库.
 
 外部站点的 schema 不受本项目控制, 字段可能为 null. 预定义模型并用校验器解析的响应一律继承 `models.py::ResponseModel`: 校验前丢弃 null, 落到字段默认值, null 与字段缺失等价. 默认值因此必须表达缺省: 集合用空集合, 可选对象与可空标量用 `None`; 数值字段的 `0` 若本身是合法取值 (评分等), 默认值必须改用 `None`. 逐字段读取、不建模型的响应不受此约束.
 
 ## 新爬虫接入
 
 1. `enums.py` 加 `SiteName` (frozen dict 加载时按代码枚举补默认槽, 见 [config.md](config.md)).
-2. 影片: `crawlers/sites/{site}.py` 实现 `profile` + `_search` / `_scrape` (或 override `fetch`); 演员: `crawlers/actor/sites/{site}.py`, `profile()` 声明 `capabilities` 与 `genders`. 消费 language 的影片爬虫在 `traits` 声明 `multi_language`, 需要文件指纹的声明 `uses_file_hash`; 测试须覆盖番号有无短横线两种形态.
+2. 影片: `crawlers/sites/{site}.py` 实现 `profile` + `_search` / `_scrape` (或 override `fetch`); 演员: `crawlers/actor/sites/{site}.py`, `profile()` 声明 `capabilities` 与 `genders`. 共用同一套接口或 CMS、只差番号形态与厂牌名的站群收在一个模块里 (`official.py` 用表, `d2pass.py` 用子类), 不按站拆文件. 消费 language 的影片爬虫在 `traits` 声明 `multi_language`, 需要文件指纹的声明 `uses_file_hash`; 测试须覆盖番号有无短横线两种形态.
 3. 导出后 `registry.register` / `actor_registry.register`. 双料站两个类用同一 `SiteName` 各注册一次; 不允许修改 `site_roles` 常量. 演员 `register` 顺序即默认 `profile_sites` 优先级. 需要 cookie / token 时给 `SiteConfig` 加字段.
 4. 加 TOML 用例 (见 [crawler-testing.md](crawler-testing.md)) 并 `just test`.
 

@@ -17,6 +17,7 @@ from amane.crawlers.sites.official import (
     Manufacturer,
     OfficialCrawler,
     _extract_series_prefix,
+    _poster_urls,
 )
 
 
@@ -138,6 +139,8 @@ async def test_user_config_takes_priority(crawler):
     ("number", "expected_domain"),
     [
         ("SSIS-001", "s1s1s1.com"),  # S1
+        ("SONE-001", "s1s1s1.com"),  # S1 (SONE 系列)
+        ("SNOS-001", "s1s1s1.com"),  # S1 (SNOS 系列)
         ("MIDV-001", "moodyz.com"),  # MOODYZ
         ("JUL-001", "www.madonna-av.com"),  # Madonna
         ("IPX-001", "ideapocket.com"),  # IdeaPocket
@@ -253,3 +256,33 @@ async def test_series_beats_studio_when_both_match(crawler):
     partial = AggregatedMetadata(number="MIDV-001", studio="S1 NO.1 STYLE")
     url = await crawler._search(SearchQuery("MIDV-001", partial_result=partial))
     assert "moodyz.com" in url  # series match wins
+
+
+# ------------------------------------------------------------------
+# 图片: 竖版海报推导
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("thumb_url", "expected"),
+    [
+        (
+            "https://cdn.up-timely.com/image/2/content/8903/sivr067-pl.jpg",
+            ["https://cdn.up-timely.com/image/2/content/8903/sivr067-ps.jpg"],
+        ),
+        # 序号目录: _1 是竖版封面, _2 是横版封面
+        (
+            "https://cdn.up-timely.com/image/17/content/35217/PLA012_2.jpg",
+            ["https://cdn.up-timely.com/image/17/content/35217/PLA012_1.jpg"],
+        ),
+        # 已是竖版封面, 或首图落到剧照序号, 都不推导
+        ("https://cdn.up-timely.com/image/17/content/35217/PLA012_1.jpg", []),
+        ("https://cdn.up-timely.com/image/17/content/35217/PLA012_3.jpg", []),
+        # 哈希文件名没有可推导的竖版地址
+        ("https://cdn.up-timely.com/image/2/content/72658/jYYpm41QBnuyDREA7Mnf8yIc0T3PAwmRSHA1welb.jpg", []),
+        ("https://cdn.up-timely.com/image/2/content/8903/sivr067-ps.jpg", []),
+        (None, []),
+    ],
+)
+def test_poster_urls(thumb_url: str | None, expected: list[str]):
+    assert _poster_urls(thumb_url) == expected

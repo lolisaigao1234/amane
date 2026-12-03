@@ -53,9 +53,11 @@
     "payload": "Payload",
     "result": "Result",
     "liveLogs": "Live Logs",
-    "progress": "Progress"
+    "progress": "Progress",
+    "logs": "Task Logs"
   },
   "empty": "No tasks",
+  "listLoadFailed": "Failed to load tasks",
   "benchmark": {
     "imagesPerSecond": "Image embedding {{value}} images/s",
     "queryMs": "Single query {{value}} ms",
@@ -80,13 +82,17 @@
     "scan_invalid": "Scan unwanted",
     "delete": "Delete",
     "semantic_index": "Semantic index",
-    "semantic_benchmark": "Benchmark"
+    "semantic_benchmark": "Benchmark",
+    "actor_push": "Push actors"
   },
   "loadMoreChildren": "Load more ({{count}})",
   "loadMoreChildren_one": "Load more ({{count}})",
   "loadMoreChildren_other": "Load more ({{count}})",
   "logView": {
-    "empty": "No logs"
+    "empty": "No logs",
+    "loading": "Loading logs",
+    "loadFailed": "Failed to load logs",
+    "truncated": "Log is long; only the latest entries are shown"
   },
   "reason": {
     "http_error": "Request rejected by the site",
@@ -160,7 +166,15 @@
     "semanticSkipped_one": "result.semanticSkipped",
     "semanticSkipped_other": "result.semanticSkipped",
     "semanticFailed_one": "result.semanticFailed",
-    "semanticFailed_other": "result.semanticFailed"
+    "semanticFailed_other": "result.semanticFailed",
+    "actorPushMatched": "Matched {{value}}",
+    "actorPushUpdated": "Updated {{value}}",
+    "actorPushImages": "Images {{value}}",
+    "actorPushSkipped": "Skipped {{value}}",
+    "actorPushNotFound": "Not found {{value}}",
+    "actorPushNoImage": "No image {{value}}",
+    "actorPushMissing": "Missing actors {{value}}",
+    "actorPushFailed": "Failed {{value}}"
   },
   "status": {
     "queued": "Queued",
@@ -183,7 +197,8 @@
       "scan_invalid": "Scan unwanted",
       "delete": "Delete",
       "semantic_index": "Semantic index",
-      "semantic_benchmark": "Benchmark"
+      "semantic_benchmark": "Benchmark",
+      "actor_push": "Push actors"
     },
     "cleanup": {
       "remove_missing_files": {
@@ -427,6 +442,16 @@
             "still": "Stills"
           }
         }
+      }
+    },
+    "actor_push": {
+      "actor_ids": {
+        "label": "Actor IDs",
+        "description": "Leave empty for all actors"
+      },
+      "force": {
+        "label": "Force overwrite",
+        "description": "Overwrite existing images and person fields on the media server"
       }
     }
   },

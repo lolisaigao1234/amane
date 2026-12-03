@@ -20,6 +20,7 @@ from ..actor_person import (
 from ..models import (
     SCRAPE_FACET_KINDS,
     Actor,
+    ActorAlias,
     ActorSortField,
     ActorUserTag,
     Comment,
@@ -45,22 +46,25 @@ from ..repo_types import (
     FacetItem,
     UserTagLinkAction,
     UserTagLinkResult,
+    UserTagScope,
     UserTagUpdates,
     WriteMode,
     _utcnow,
 )
 from .actor_browse import browse_actors
-from .base import RepositoryMixinBase
+from .base import RepositoryMixinBase, acquire_write_lock, chunks
 from .facet_helpers import (
     LINK_FACETS,
     SCALAR_FACETS,
     add_one_actor_alias,
+    any_entity_exists,
     apply_user_tags_to_actors,
     apply_user_tags_to_metadata,
-    delete_link_facet,
-    delete_scalar_facet,
+    delete_link_facets,
+    delete_scalar_facets,
     get_facet,
     list_facets,
+    list_user_tag_marked_ids,
     merge_link_facets,
     merge_scalar_facets,
     normalize_names,
@@ -84,7 +88,7 @@ async def _rows_by_names[T: Actor | Director | Tag | Studio | Publisher | Series
 
 
 async def _ensure_user_tags_once(session: AsyncSession, names: Sequence[str]) -> tuple[list[UserTag], int]:
-    """一次尝试: 按名称取回已存在的行, 其余插入; 撞唯一索引由调用方回滚重试."""
+    """一次尝试: 按名称取回已存在的行, 其余插入; 撞唯一索引由调用方回滚重试. 不提交."""
     existing = {
         row.name: row for row in (await session.exec(select(UserTag).where(col(UserTag.name).in_(names)))).all()
     }
@@ -98,7 +102,6 @@ async def _ensure_user_tags_once(session: AsyncSession, names: Sequence[str]) ->
         created += 1
     await session.flush()
     tags = [existing[name] for name in names]
-    await session.commit()
     return tags, created
 
 
@@ -248,7 +251,10 @@ class FacetsRepoMixin(RepositoryMixinBase):
     ) -> FacetBatchResult:
         """整体赋值一批分类的收藏位, 单个事务; 分类不支持收藏抛 ``ValueError``."""
         async with self._session() as session:
-            return await set_facets_favorite(session, kind, facet_ids, is_favorite)
+            await acquire_write_lock(session)
+            result = await set_facets_favorite(session, kind, facet_ids, is_favorite)
+            await session.commit()
+            return result
 
     async def get_facet(self, kind: FacetKind, facet_id: int) -> FacetItem | None:
         async with self._session() as session:
@@ -266,6 +272,43 @@ class FacetsRepoMixin(RepositoryMixinBase):
         async with self._session() as session:
             rows = (await session.exec(select(Actor.id, Actor.name).where(col(Actor.id).in_(ids)))).all()
             return {int(i): str(n) for i, n in rows if i is not None}
+
+    async def get_actors(self, actor_ids: Sequence[int]) -> list[Actor]:
+        """按 ID 保序批量查; 不存在的 id 不出现."""
+        ids = unique_ids(actor_ids)
+        if not ids:
+            return []
+        by_id: dict[int, Actor] = {}
+        async with self._session() as session:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                rows = (await session.exec(select(Actor).where(col(Actor.id).in_(chunk)))).all()
+                by_id.update({int(actor.id): actor for actor in rows if actor.id is not None})
+        return [by_id[actor_id] for actor_id in ids if actor_id in by_id]
+
+    async def get_actor_aliases_map(self, actor_ids: Sequence[int] | None = None) -> dict[int, list[str]]:
+        """按 actor_id 分组的别名; ``None`` 取全表, 否则按 500 个 id 分批查."""
+        rows: list[tuple[int, str]] = []
+        async with self._session() as session:
+            if actor_ids is None:
+                stmt = select(ActorAlias.actor_id, ActorAlias.name).order_by(
+                    col(ActorAlias.actor_id), col(ActorAlias.position), col(ActorAlias.id)
+                )
+                rows = [(int(actor_id), str(name)) for actor_id, name in (await session.exec(stmt)).all()]
+            else:
+                ids = unique_ids(actor_ids)
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    stmt = (
+                        select(ActorAlias.actor_id, ActorAlias.name)
+                        .where(col(ActorAlias.actor_id).in_(chunk))
+                        .order_by(col(ActorAlias.actor_id), col(ActorAlias.position), col(ActorAlias.id))
+                    )
+                    rows.extend((int(actor_id), str(name)) for actor_id, name in (await session.exec(stmt)).all())
+        out: dict[int, list[str]] = {}
+        for actor_id, name in rows:
+            out.setdefault(actor_id, []).append(name)
+        return out
 
     async def get_actors_by_names(self, names: Sequence[str]) -> list[Actor]:
         """按展示名批量查; 不存在的名字不出现."""
@@ -447,13 +490,19 @@ class FacetsRepoMixin(RepositoryMixinBase):
     async def rename_facet(self, kind: FacetKind, facet_id: int, new_name: str) -> FacetItem | None:
         """先改 Metadata 真值再重投影. 爬取侧同时写单跳 alias, 否则重刮会回到旧名.
         新名称与另一实体冲突时抛 ``ValueError``; 不存在返回 None.
+
+        冲突判定与写入同处一个写事务: 并发同名改名不会双双通过判定后撞唯一索引.
         """
         async with self._session() as session:
+            await acquire_write_lock(session)
             if kind in LINK_FACETS:
-                return await rename_link_facet(session, LINK_FACETS[kind], facet_id, new_name)
-            if kind in SCALAR_FACETS:
-                return await rename_scalar_facet(session, SCALAR_FACETS[kind], facet_id, new_name)
-            raise ValueError(f"unknown facet kind: {kind}")
+                item = await rename_link_facet(session, LINK_FACETS[kind], facet_id, new_name)
+            elif kind in SCALAR_FACETS:
+                item = await rename_scalar_facet(session, SCALAR_FACETS[kind], facet_id, new_name)
+            else:
+                raise ValueError(f"unknown facet kind: {kind}")
+            await session.commit()
+            return item
 
     async def merge_facets(self, kind: FacetKind, target_id: int, source_ids: list[int]) -> FacetItem | None:
         """关联迁到 target, 删除 source. 爬取侧同时写压缩后的 alias.
@@ -464,28 +513,48 @@ class FacetsRepoMixin(RepositoryMixinBase):
             raise ValueError("合并目标不能是来源之一")
 
         async with self._session() as session:
+            await acquire_write_lock(session)
             if kind in LINK_FACETS:
-                return await merge_link_facets(session, LINK_FACETS[kind], target_id, source_id_set)
-            if kind in SCALAR_FACETS:
-                return await merge_scalar_facets(session, SCALAR_FACETS[kind], target_id, source_id_set)
-            raise ValueError(f"unknown facet kind: {kind}")
+                item = await merge_link_facets(session, LINK_FACETS[kind], target_id, source_id_set)
+            elif kind in SCALAR_FACETS:
+                item = await merge_scalar_facets(session, SCALAR_FACETS[kind], target_id, source_id_set)
+            else:
+                raise ValueError(f"unknown facet kind: {kind}")
+            await session.commit()
+            return item
 
-    async def delete_facet(self, kind: FacetKind, facet_id: int) -> bool:
-        """爬取侧写 block 并从真值剔除后再删实体. user_tag 硬删挂载与实体, 不写规则. 不存在返回 False."""
-        async with self._session() as session:
-            if kind == FacetKind.USER_TAG:
-                tag = await session.get(UserTag, facet_id)
-                if tag is None:
-                    return False
-                await purge_user_tag_links(session, facet_id)
-                await session.delete(tag)
-                await session.commit()
-                return True
-            if kind in LINK_FACETS:
-                return await delete_link_facet(session, LINK_FACETS[kind], facet_id)
-            if kind in SCALAR_FACETS:
-                return await delete_scalar_facet(session, SCALAR_FACETS[kind], facet_id)
+    async def batch_delete_facets(
+        self, kind: FacetKind, facet_ids: Sequence[int], *, add_rule: bool = False
+    ) -> tuple[int, int]:
+        """批量删除分类, 整个批次一次写事务; ``add_rule`` 对整批统一成立.
+
+        返回 ``(删除数, 不存在的 id 数)``. 一次 ``IN`` 取回实体, 真值剔除合并为一次重写;
+        user_tag 硬删挂载与实体, 不进规则表.
+        """
+        # kind 校验先于空列表: 空请求不该把未知 kind 变成静默的成功.
+        if kind not in LINK_FACETS and kind not in SCALAR_FACETS and kind != FacetKind.USER_TAG:
             raise ValueError(f"unknown facet kind: {kind}")
+        ids = unique_ids(facet_ids)
+        if not ids:
+            return 0, 0
+        async with self._session() as session:
+            await acquire_write_lock(session)
+            if kind == FacetKind.USER_TAG:
+                tags = list((await session.exec(select(UserTag).where(col(UserTag.id).in_(ids)))).all())
+                removed = {int(tag.id) for tag in tags if tag.id is not None}
+                if removed:
+                    await purge_user_tag_links(session, list(removed))
+                    for tag in tags:
+                        await session.delete(tag)
+            elif kind in LINK_FACETS:
+                removed, _missing = await delete_link_facets(session, LINK_FACETS[kind], ids, add_rule=add_rule)
+            elif kind in SCALAR_FACETS:
+                removed, _missing = await delete_scalar_facets(session, SCALAR_FACETS[kind], ids, add_rule=add_rule)
+            else:
+                raise ValueError(f"unknown facet kind: {kind}")
+            await session.commit()
+        deleted = len(removed)
+        return deleted, len(ids) - deleted
 
     async def list_facet_rules(self, kind: FacetKind) -> list[FacetRule]:
         if kind not in SCRAPE_FACET_KINDS:
@@ -494,17 +563,29 @@ class FacetsRepoMixin(RepositoryMixinBase):
             stmt = select(FacetRule).where(col(FacetRule.kind) == kind).order_by(asc(col(FacetRule.source_name)))
             return list((await session.exec(stmt)).all())
 
-    async def delete_facet_rule(self, kind: FacetKind, rule_id: int) -> bool:
-        """删除单条规则; 不回填历史 Metadata. 不存在或 kind 不匹配返回 False."""
+    async def batch_delete_facet_rules(self, kind: FacetKind, rule_ids: Sequence[int]) -> tuple[int, int]:
+        """批量删除规则, 单次事务; 不回填历史 Metadata.
+
+        不属于该 kind 的 id 与不存在同样计入 missing, 避免跨分类误删.
+        """
         if kind not in SCRAPE_FACET_KINDS:
             raise ValueError(f"facet kind {kind} 不支持规则")
+        ids = unique_ids(rule_ids)
+        if not ids:
+            return 0, 0
+        deleted = 0
         async with self._session() as session:
-            rule = await session.get(FacetRule, rule_id)
-            if rule is None or rule.kind != kind:
-                return False
-            await session.delete(rule)
+            for chunk in chunks(ids):
+                rows = (
+                    await session.exec(
+                        select(FacetRule).where(col(FacetRule.id).in_(chunk), col(FacetRule.kind) == kind)
+                    )
+                ).all()
+                for rule in rows:
+                    await session.delete(rule)
+                    deleted += 1
             await session.commit()
-            return True
+        return deleted, len(ids) - deleted
 
     async def list_user_tags(self) -> list[UserTag]:
         async with self._session() as session:
@@ -521,13 +602,16 @@ class FacetsRepoMixin(RepositoryMixinBase):
         if not unique:
             return [], 0
         async with self._session() as session:
+            await acquire_write_lock(session)
             try:
-                return await _ensure_user_tags_once(session, unique)
+                tags, created = await _ensure_user_tags_once(session, unique)
             except IntegrityError:
                 # 并发同名创建: 双方的 SELECT 都在对方提交前未命中, 后者撞唯一索引.
                 # 回滚重查即可取回对方刚提交的行, 不必把冲突暴露成 500.
                 await session.rollback()
-                return await _ensure_user_tags_once(session, unique)
+                tags, created = await _ensure_user_tags_once(session, unique)
+            await session.commit()
+            return tags, created
 
     async def update_user_tag(self, user_tag_id: int, **updates: Unpack[UserTagUpdates]) -> UserTag | None:
         async with self._session() as session:
@@ -541,17 +625,6 @@ class FacetsRepoMixin(RepositoryMixinBase):
             await session.commit()
             await session.refresh(tag)
             return tag
-
-    async def delete_user_tag(self, user_tag_id: int) -> bool:
-        async with self._session() as session:
-            tag = await session.get(UserTag, user_tag_id)
-            if tag is None:
-                return False
-            # 显式删除挂载, 不依赖 SQLite FK pragma
-            await purge_user_tag_links(session, user_tag_id)
-            await session.delete(tag)
-            await session.commit()
-            return True
 
     async def list_metadata_user_tags(self, metadata_id: int) -> list[UserTag]:
         async with self._session() as session:
@@ -582,9 +655,59 @@ class FacetsRepoMixin(RepositoryMixinBase):
         *,
         action: UserTagLinkAction,
     ) -> UserTagLinkResult:
-        """把一组用户标签应用到一组影片."""
+        """把一组用户标签应用到一组影片; 标签与条目的判定和写入同处一个写事务."""
         async with self._session() as session:
-            return await apply_user_tags_to_metadata(session, ids, user_tag_ids, action)
+            await acquire_write_lock(session)
+            result = await apply_user_tags_to_metadata(session, ids, user_tag_ids, action)
+            await session.commit()
+            return result
+
+    async def find_user_tag(self, name: str) -> UserTag | None:
+        """按名称取用户标签; 收藏等功能标签用它判断标签是否已建立."""
+        async with self._session() as session:
+            stmt = select(UserTag).where(col(UserTag.name) == name)
+            return (await session.exec(stmt)).first()
+
+    async def list_user_tag_marked_ids(
+        self,
+        *,
+        user_tag_id: int,
+        entity_ids: Sequence[int],
+        scope: UserTagScope = "metadata",
+    ) -> set[int]:
+        """这批条目中挂载了该标签的 id; 供 ``is_favorite`` 一次查完一页."""
+        async with self._session() as session:
+            return await list_user_tag_marked_ids(session, user_tag_id=user_tag_id, entity_ids=entity_ids, scope=scope)
+
+    async def apply_feature_user_tag(
+        self,
+        ids: Sequence[int],
+        *,
+        name: str,
+        action: UserTagLinkAction,
+        scope: UserTagScope = "metadata",
+    ) -> UserTagLinkResult:
+        """按名称解析功能标签并在同一次写事务内挂载或卸载.
+
+        标签取自名称锚点: 挂载时不存在即新建, 因此改名后新标记落在新名上, 既有标记留在旧名.
+        卸载只按名查找; 挂载在没有命中任何实体时同样不建标签 — 请求既然什么都没匹配到, 就不该
+        在标签表里留下需要人工清理的零计数行.
+        """
+        async with self._session() as session:
+            await acquire_write_lock(session)
+            entity_ids = unique_ids(ids)
+            apply = apply_user_tags_to_metadata if scope == "metadata" else apply_user_tags_to_actors
+            if not await any_entity_exists(session, entity_ids, scope):
+                await session.commit()
+                return UserTagLinkResult(changed=0, unchanged=0, missing=len(entity_ids))
+            if action == "attach":
+                tags, _created = await _ensure_user_tags_once(session, [name])
+            else:
+                tags = list((await session.exec(select(UserTag).where(col(UserTag.name) == name))).all())
+            tag_ids = [tag.id for tag in tags if tag.id is not None]
+            result = await apply(session, entity_ids, tag_ids, action)
+            await session.commit()
+            return result
 
     async def apply_actor_user_tags(
         self,
@@ -593,9 +716,12 @@ class FacetsRepoMixin(RepositoryMixinBase):
         *,
         action: UserTagLinkAction,
     ) -> UserTagLinkResult:
-        """把一组用户标签应用到一组演员."""
+        """把一组用户标签应用到一组演员; 标签与条目的判定和写入同处一个写事务."""
         async with self._session() as session:
-            return await apply_user_tags_to_actors(session, ids, user_tag_ids, action)
+            await acquire_write_lock(session)
+            result = await apply_user_tags_to_actors(session, ids, user_tag_ids, action)
+            await session.commit()
+            return result
 
     async def list_comments(self, metadata_id: int) -> list[Comment]:
         async with self._session() as session:

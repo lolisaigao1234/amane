@@ -19,6 +19,7 @@ from ..crawlers.r18dev import R18Database
 from ..db.models import TaskType
 from ..enums import BrowserBackendName, BrowserMode, SiteName
 from ..handlers import (
+    ActorPushHandler,
     ActorScrapeHandler,
     CleanupHandler,
     DeleteHandler,
@@ -62,6 +63,10 @@ if TYPE_CHECKING:
 logger = structlog.get_logger()
 
 
+PROXY_DOWNLOAD_CONCURRENCY = 16
+"""``GET /resources/proxy`` 的并发上限. 每个请求都起一次出站下载, 该端点由用户点击触发, 需要端点级上限."""
+
+
 @dataclass
 class NetworkStack:
     """limiters → web_client → http_client → factory 的一次构造结果."""
@@ -90,8 +95,10 @@ def build_network_stack(
     site_config = hot.scraping.site_config
 
     def _register_site(site: str, profile: CrawlerProfile) -> None:
-        urls = [*profile.urls, profile.base_url]
-        site_urls[site] = urls
+        # 双料站的影片与演员爬虫可以有不同入口 (theporndb 影片走 REST 主机、演员走 GraphQL 主机),
+        # 两者都要限速, 因此合并而不是覆盖.
+        urls = [*site_urls.get(site, []), *profile.urls, profile.base_url]
+        site_urls[site] = list(dict.fromkeys(urls))
         if not profile.same_origin_referer:
             return
         # 用户配置的镜像域同样纳入, 否则图片仍按裸请求发出.
@@ -217,6 +224,7 @@ class AppRuntime:
     release_checker: ReleaseChecker
     resource_store: ResourceStore
     proxy_failure_cache: ProxyFailureCache
+    proxy_downloads: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(PROXY_DOWNLOAD_CONCURRENCY))
     watcher_service: WatcherService | None = None
     feed_service: FeedService | None = None
     safe_dirs: list[Path] | None = field(default_factory=list)
@@ -578,6 +586,7 @@ def build_handlers(
             plugin_manager.descriptors() if plugin_manager is not None else None,
         ),
         TaskType.ACTOR_SCRAPE: ActorScrapeHandler(repo, factory, resource_store, hot, web_client),
+        TaskType.ACTOR_PUSH: ActorPushHandler(repo, resource_store, hot),
         TaskType.ORGANIZE: OrganizeHandler(
             repo,
             hot,

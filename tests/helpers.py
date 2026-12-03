@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from alembic.config import Config
+from sqlalchemy import update
+from sqlmodel import col
 
+from amane.db.models import Task, TaskStatus
 from amane.db.sqlite_migrate import migrations_dir
 
 if TYPE_CHECKING:
@@ -234,3 +237,28 @@ class LoopProgressProbe:
                 return
             await asyncio.sleep(0.01)
         self._released.set()
+
+
+async def finish_task(repo: Repository, task_id: int, result: dict[str, object] | None = None) -> None:
+    """测试 setup: 把任务推进到终态, 不依赖队列顺序或 worker.
+
+    状态迁移是条件 UPDATE, 未认领的 QUEUED 行不能被完成; 只需要终态行的用例先直接置 RUNNING.
+    """
+    async with repo._session() as session:
+        await session.exec(update(Task).where(col(Task.id) == task_id).values(status=TaskStatus.RUNNING))
+        await session.commit()
+    assert await repo.complete_task(task_id, result) is True
+
+
+def write_text(path: Path, text: str) -> None:
+    """按 utf-8 写文本文件.
+
+    Windows 的默认编码是 cp1252, 不指定时写中文会抛 UnicodeEncodeError. 写含非 ASCII 的内容时
+    经此写入 (或给 Path.write_text 显式传 encoding); 纯 ASCII 的字面量直接调原方法即可.
+    """
+    path.write_text(text, encoding="utf-8")
+
+
+def read_text(path: Path) -> str:
+    """按 utf-8 读文本文件, 与 write_text 对称."""
+    return path.read_text(encoding="utf-8")

@@ -165,20 +165,30 @@ async def test_rename_facet_and_delete_needs_approval(write_deps: AgentDeps) -> 
     studios, _ = await write_deps.repo.list_facets(FacetKind.STUDIO, limit=10)
     assert [item.name for item in studios] == ["StudioB"]
     with pytest.raises(ApprovalRequired) as exc:
-        await tool_fn(build_facet_identity_capability(), "delete_facet")(
-            ToolCallContext(write_deps, tool_call_id="tc-del-facet"), kind=FacetKind.STUDIO, facet_id=facet_id
+        await tool_fn(build_facet_identity_capability(), "batch_delete_facets")(
+            ToolCallContext(write_deps, tool_call_id="tc-del-facet"), kind=FacetKind.STUDIO, facet_ids=[facet_id]
         )
     meta = exc.value.metadata or {}
-    assert meta["tool"] == "delete_facet"
-    assert meta["extra"].get("facet_id") == facet_id
-    deleted = await tool_fn(build_facet_identity_capability(), "delete_facet")(
+    assert meta["tool"] == "batch_delete_facets"
+    assert meta["extra"].get("facet_ids") == [facet_id]
+    deleted = await tool_fn(build_facet_identity_capability(), "batch_delete_facets")(
         ToolCallContext(write_deps, tool_call_id="tc-del-facet", tool_call_approved=True),
         kind=FacetKind.STUDIO,
-        facet_id=facet_id,
+        facet_ids=[facet_id],
     )
-    assert deleted == TOOL_OK
+    assert deleted == {"changed": 1, "missing": 0}
     studios, _ = await write_deps.repo.list_facets(FacetKind.STUDIO, limit=10)
     assert studios == []
+
+    # 空列表是调用方错误, 与 HTTP 层的 422 对应, 不进入审批
+    empty_facets = await tool_fn(build_facet_identity_capability(), "batch_delete_facets")(
+        ToolCallContext(write_deps), kind=FacetKind.STUDIO, facet_ids=[]
+    )
+    assert empty_facets == {"error": "facet_ids 为空"}
+    empty_rules = await tool_fn(build_facet_identity_capability(), "batch_delete_facet_rules")(
+        ToolCallContext(write_deps), kind=FacetKind.STUDIO, rule_ids=[]
+    )
+    assert empty_rules == {"error": "rule_ids 为空"}
 
 
 @pytest.mark.asyncio
@@ -217,6 +227,9 @@ async def test_task_submit_cancel_retry(write_deps: AgentDeps) -> None:
     task = await write_deps.repo.get_task(task_id)
     assert task is not None
     assert task.status == TaskStatus.FAILED
+    # 已终态的任务不再回执成功: 取消必须真的改到状态.
+    again = await tool_fn(build_task_ops_capability(), "cancel_task")(ToolCallContext(write_deps), task_id=task_id)
+    assert again != TOOL_OK
     # force failed with same payload for retry path when already failed
     retried = await tool_fn(build_task_ops_capability(), "retry_task")(ToolCallContext(write_deps), task_id=task_id)
     new_task_id = int(retried["task_id"])
