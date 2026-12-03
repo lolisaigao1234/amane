@@ -5,7 +5,7 @@ shared HttpClient: no second session, proxy policy, retry loop or credentials.
 """
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -41,7 +41,7 @@ class _AmaneAPI(DlsiteAPI):
     @asynccontextmanager
     async def get(
         self, url: str, *, params: dict[str, str] | None = None, raise_for_status: bool = True
-    ) -> AsyncIterator[_Response]:
+    ) -> AsyncGenerator[_Response]:
         if params:
             url += "?" + urlencode(params)
         try:
