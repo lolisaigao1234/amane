@@ -8563,7 +8563,8 @@
           "western",
           "fc2",
           "amateur",
-          "hentai"
+          "hentai",
+          "doujin"
         ],
         "title": "ContentType"
       },
@@ -9955,6 +9956,9 @@
                   "airav",
                   "freejavbt"
                 ],
+                "doujin": [
+                  "dlsite"
+                ],
                 "fc2": [
                   "javdb",
                   "fc2ppvdb",
@@ -10086,6 +10090,18 @@
                   "use_proxy": true
                 },
                 "dahlia": {
+                  "cookie": {},
+                  "languages": [
+                    "zh",
+                    "ja",
+                    "en"
+                  ],
+                  "official_routes": {},
+                  "rate_limit": 2.0,
+                  "use_browser": "auto",
+                  "use_proxy": true
+                },
+                "dlsite": {
                   "cookie": {},
                   "languages": [
                     "zh",
@@ -15410,6 +15426,7 @@
                   "c0930",
                   "caribbeancom",
                   "dahlia",
+                  "dlsite",
                   "dmm",
                   "faleno",
                   "fc2",
@@ -15460,6 +15477,7 @@
                   "c0930",
                   "caribbeancom",
                   "dahlia",
+                  "dlsite",
                   "dmm",
                   "faleno",
                   "fc2",
@@ -15510,6 +15528,7 @@
                   "c0930",
                   "caribbeancom",
                   "dahlia",
+                  "dlsite",
                   "dmm",
                   "faleno",
                   "fc2",
@@ -16183,6 +16202,7 @@
           "c0930",
           "caribbeancom",
           "dahlia",
+          "dlsite",
           "dmm",
           "faleno",
           "fc2",

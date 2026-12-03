@@ -1857,7 +1857,8 @@ export const ContentTypeSchema = {
         'western',
         'fc2',
         'amateur',
-        'hentai'
+        'hentai',
+        'doujin'
     ],
     title: 'ContentType'
 } as const;
@@ -3290,6 +3291,9 @@ export const HotSettingsSchema = {
                         'airav',
                         'freejavbt'
                     ],
+                    doujin: [
+                        'dlsite'
+                    ],
                     fc2: [
                         'javdb',
                         'fc2ppvdb',
@@ -3421,6 +3425,18 @@ export const HotSettingsSchema = {
                         use_proxy: true
                     },
                     dahlia: {
+                        cookie: {},
+                        languages: [
+                            'zh',
+                            'ja',
+                            'en'
+                        ],
+                        official_routes: {},
+                        rate_limit: 2,
+                        use_browser: 'auto',
+                        use_proxy: true
+                    },
+                    dlsite: {
                         cookie: {},
                         languages: [
                             'zh',
@@ -8842,6 +8858,7 @@ export const ScrapingConfigSchema = {
                         'c0930',
                         'caribbeancom',
                         'dahlia',
+                        'dlsite',
                         'dmm',
                         'faleno',
                         'fc2',
@@ -8892,6 +8909,7 @@ export const ScrapingConfigSchema = {
                         'c0930',
                         'caribbeancom',
                         'dahlia',
+                        'dlsite',
                         'dmm',
                         'faleno',
                         'fc2',
@@ -8942,6 +8960,7 @@ export const ScrapingConfigSchema = {
                         'c0930',
                         'caribbeancom',
                         'dahlia',
+                        'dlsite',
                         'dmm',
                         'faleno',
                         'fc2',
@@ -9629,6 +9648,7 @@ export const SiteNameSchema = {
         'c0930',
         'caribbeancom',
         'dahlia',
+        'dlsite',
         'dmm',
         'faleno',
         'fc2',
